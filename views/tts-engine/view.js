@@ -453,6 +453,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                 window.ttsLog('🆓 무료 API 사용 (F0 - 백엔드 환경 변수)');
             }
 
+            // 2026-05-04: timeout 30s → 180s — CosyVoice 등 로컬 추론 대응 (긴 한국어 + 영문 약어)
             const response = await window.fetchWithTimeout(reader.apiEndpoint, {
                 method: 'POST',
                 headers: headers,
@@ -462,7 +463,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                     rate: 1.0,
                     usePaidApi: window.apiKeyConfig.usePaidApi
                 })
-            }, 30000);
+            }, 180000);
 
             if (!response.ok) {
                 const errorData = await response.json().catch(() => ({}));

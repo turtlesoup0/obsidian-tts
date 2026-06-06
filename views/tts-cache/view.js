@@ -3,8 +3,13 @@
 // 의존성: tts-core, tts-text
 // ============================================
 
-// 가드 패턴: 중복 로드 방지
-if (!window.offlineCacheManager) {
+// 모듈 버전 — 변경 시 module guard bypass + 새 코드로 교체
+// (regenerateCache/synthesize timeout 등 변경 시 숫자 bump)
+const TTS_CACHE_MODULE_VERSION = '2026-05-04-v3-180s-timeout';
+
+// 가드 패턴: 중복 로드 방지 + 버전 미스매치 시 강제 재로드
+if (!window.offlineCacheManager || window._ttsCacheModuleVersion !== TTS_CACHE_MODULE_VERSION) {
+    window._ttsCacheModuleVersion = TTS_CACHE_MODULE_VERSION;
 
     // ============================================
     // Offline Cache Manager (IndexedDB)
@@ -469,6 +474,9 @@ if (!window.serverCacheManager) {
                 window.ttsLog?.(`🎙️ TTS 생성 중...`);
 
                 // Use existing TTS generation function
+                // 2026-05-04: useCache=false 추가 — tts-proxy internal 캐시 우회 강제.
+                // 백엔드 변경 (예: edge-tts → CosyVoice) 후 재생성 시 tts-proxy 가 옛날 캐시
+                // (text+voice+rate 해시 매칭) 를 HIT 반환하던 회귀 수정.
                 const response = await window.fetchWithTimeout(apiEndpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -476,9 +484,10 @@ if (!window.serverCacheManager) {
                         text: content,
                         voice: voiceName || window.ttsConfig?.defaultVoice || 'ko-KR-SunHiNeural',
                         rate: window.ttsConfig?.defaultRate || 1.0,
-                        pitch: '+0Hz'
+                        pitch: '+0Hz',
+                        useCache: false
                     })
-                }, 30000);
+                }, 180000);
 
                 if (!response.ok) {
                     throw new Error(`TTS 생성 실패: HTTP ${response.status}`);

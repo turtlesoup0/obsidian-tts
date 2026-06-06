@@ -88,6 +88,70 @@ if (!window._integratedStylesLoaded) {
         box-shadow: 0 4px 12px rgba(0,0,0,0.3);
         ${!lowEndMode ? 'transition: transform 0.2s; will-change: transform;' : ''}
     }
+
+    /* ============================================
+       2026-04-28: 재생 컨트롤 위젯 (좌하단) + TTS 위치+토글 그룹화 (우하단)
+       ============================================ */
+
+    /* 우측 그룹: ttsBtn + 자동이동 토글을 가로로 묶음 */
+    .in-right-group {
+        position: fixed;
+        bottom: 20px;
+        right: 20px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        z-index: 800;
+    }
+    /* 우측 그룹 내부에서는 fixed 해제 (그룹이 fixed) */
+    .in-right-group > .in-action-btn,
+    .in-right-group > .in-tts-toggle-container {
+        position: static;
+        bottom: auto;
+        right: auto;
+        left: auto;
+    }
+
+    /* 좌하단 재생 컨트롤 */
+    .in-playback-controls {
+        position: fixed;
+        bottom: 20px;
+        left: 20px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        z-index: 800;
+    }
+    .in-playback-btn {
+        width: 44px;
+        height: 44px;
+        border-radius: 50%;
+        border: none;
+        padding: 0;
+        color: #fff;
+        background: #9C27B0;
+        font-size: 18px;
+        font-weight: bold;
+        cursor: pointer;
+        text-align: center;
+        line-height: 44px;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+        /* iOS: 300ms 지연 제거 + 더블탭 줌 차단 */
+        touch-action: manipulation;
+        -webkit-tap-highlight-color: rgba(255,255,255,0.2);
+        ${!lowEndMode ? 'transition: transform 0.15s, background-color 0.2s;' : ''}
+    }
+    .in-playback-btn:active { transform: scale(0.92); }
+    .in-playback-btn.in-playback-play {
+        width: 52px;
+        height: 52px;
+        line-height: 52px;
+        font-size: 22px;
+        background: #4CAF50;
+    }
+    .in-playback-btn.in-playback-play.in-playing {
+        background: #FF9800;
+    }
     .in-tts-toggle-label {
         font-size: 14px;
         font-weight: 500;
@@ -159,6 +223,10 @@ if (!window._integratedStylesLoaded) {
         .in-action-btn { bottom: 86px; padding: 10px 16px; font-size: 11px; }
         .in-tts-toggle-container { bottom: 86px; padding: 10px 12px; }
         .in-tts-toggle-label { display: none; }
+        .in-right-group { bottom: 86px; gap: 8px; }
+        .in-playback-controls { bottom: 86px; gap: 6px; }
+        .in-playback-btn { width: 38px; height: 38px; line-height: 38px; font-size: 15px; }
+        .in-playback-btn.in-playback-play { width: 44px; height: 44px; line-height: 44px; font-size: 18px; }
         .in-search-container { flex-direction: column; }
         .in-search-input { min-width: unset; }
         .in-inline-media, .in-inline-keywords { display: block; margin-top: 8px; }

@@ -549,12 +549,10 @@ pages.forEach((p, idx) => {
 
 // ============================================
 // 초기 로딩
+// 2026-05-04: updateAllCacheStatus() 호출 제거 — 859개 노트 진입 시 IndexedDB+HTTP
+// 일괄 조회로 노트 로딩 매우 느림. 캐시 상태 표시기 ('...' 그대로) 보다 진입 속도 우선.
+// 캐시 상태는 단건 작업 (재생성/삭제) 후 updateCacheStatusForNote 로 개별 갱신.
 // ============================================
-if (window.updateAllCacheStatus) {
-    setTimeout(() => {
-        window.updateAllCacheStatus();
-    }, 500);
-}
 
 setTimeout(() => {
     if (window.serverCacheManager && window.serverCacheManager.stats) {

@@ -193,22 +193,32 @@ window.ttsLog('📍 위치 동기화:', window.ttsModeConfig?.features?.position
 
 // ============================================
 // TTS 엔드포인트 설정 (모드 기반)
+// 2026-05-04: DEFAULT 를 Tailscale 직접 URL 로 변경
+// 이전: 'https://tts.tech-insight.org/api/tts' (Cloudflare) — 100s timeout, 524 에러 회귀
 // ============================================
-const LOCAL_EDGE_TTS_DEFAULT = 'https://tts.tech-insight.org/api/tts';
+const LOCAL_EDGE_TTS_DEFAULT = 'http://100.107.208.106:5051/api/tts';
 const AZURE_FUNCTION_DEFAULT = '';  // Azure 의존성 제거 (2026-04-24) — 레거시 참조 유지용 빈 값
 
-const localEdgeTtsUrl = secrets.localEdgeTtsUrl
+// 2026-05-04: config.localEdgeTtsUrl (obsidian-tts-config.md) 가 lookup 체인에 누락된 버그 수정
+// 이전 흐름: secrets.localEdgeTtsUrl (localStorage 만 봄) || localStorage || DEFAULT → 항상 DEFAULT
+// 수정: config 값을 1순위로
+const localEdgeTtsUrl = config.localEdgeTtsUrl
+    || secrets.localEdgeTtsUrl
     || localStorage.getItem('tts_localEdgeTtsUrl')
     || LOCAL_EDGE_TTS_DEFAULT;
 const azureFunctionUrl = config.azureFunctionUrl
     || localStorage.getItem('tts_azureFunctionUrl')
     || AZURE_FUNCTION_DEFAULT;
 
+// 2026-05-04: useLocalEdgeTts 를 매번 모드 기반으로 강제 재계산
+// 이전: localStorage 오버라이드가 false 인 채로 굳어 Cloudflare(524 timeout) 경로 사용 회귀
+// 이제: hybrid/local 모드면 무조건 Tailscale 직접 (CosyVoice 자체 추론 시간 보호)
+const _modeUseLocal = (window.ttsModeConfig?.features?.tts === 'local');
 if (!window.ttsEndpointConfig) {
     window.ttsEndpointConfig = {
         azureFunctionUrl: azureFunctionUrl,
         localEdgeTtsUrl: localEdgeTtsUrl,
-        useLocalEdgeTts: (window.ttsModeConfig?.features?.tts === 'local')  // 모드 기반 자동 설정
+        useLocalEdgeTts: _modeUseLocal
     };
 } else {
     if (localEdgeTtsUrl) {
@@ -217,13 +227,16 @@ if (!window.ttsEndpointConfig) {
     if (azureFunctionUrl) {
         window.ttsEndpointConfig.azureFunctionUrl = azureFunctionUrl;
     }
+    // 매 로드마다 모드 기반으로 재설정 (옛 localStorage 오버라이드 무시)
+    window.ttsEndpointConfig.useLocalEdgeTts = _modeUseLocal;
 }
 
-// localStorage에서 수동 설정 복원 (우선순위: 수동 설정 > 모드 설정)
-const savedEndpointMode = localStorage.getItem('ttsPlayer_useLocalEdgeTts');
-if (savedEndpointMode !== null) {
-    window.ttsEndpointConfig.useLocalEdgeTts = (savedEndpointMode === 'true');
-}
+// localStorage 의 옛 ttsPlayer_useLocalEdgeTts 값은 더 이상 존중하지 않음 (Cloudflare 524 회귀 방지)
+// 필요시 아래 주석 해제로 복원 가능:
+// const savedEndpointMode = localStorage.getItem('ttsPlayer_useLocalEdgeTts');
+// if (savedEndpointMode !== null) {
+//     window.ttsEndpointConfig.useLocalEdgeTts = (savedEndpointMode === 'true');
+// }
 
 window.ttsLog('🔧 TTS Endpoint Config:', {
     localEdgeTtsUrl: window.ttsEndpointConfig.localEdgeTtsUrl || '(없음)',

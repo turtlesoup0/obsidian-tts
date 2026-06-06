@@ -120,11 +120,12 @@ const initUI = () => {
         // 기존 UI 전체 제거 (검색 컨테이너 포함)
         existingContainer.remove();
 
-        // 기존 버튼/토글 제거 (이중으로 남은 것들 대비)
-        const existingButtons = document.querySelectorAll('.in-action-btn');
-        existingButtons.forEach(b => b.remove());
-        const existingToggle = document.querySelector('.in-tts-toggle-container');
-        if (existingToggle) existingToggle.remove();
+        // 기존 버튼/토글/그룹/재생컨트롤 제거 (이중으로 남은 것들 대비)
+        document.querySelectorAll('.in-action-btn').forEach(b => b.remove());
+        document.querySelectorAll('.in-tts-toggle-container').forEach(b => b.remove());
+        document.querySelectorAll('.in-right-group').forEach(b => b.remove());
+        document.querySelectorAll('.in-playback-controls').forEach(b => b.remove());
+        document.querySelectorAll('.integrated-ui-buttons-container').forEach(b => b.remove());
     }
 
     // 검색/필터 UI
@@ -279,14 +280,11 @@ const initUI = () => {
     // 위치 버튼: 통합노트(TTS_POSITION_READ_ENDPOINT 있는 경우)에서만 생성
     if (!showPositionButtons) return;
 
-    // 버튼 위치 설정 (2026-04-28: saveBtn/gotoBtn 제거 — TTS 위치 동기화 버튼만 유지)
+    // 버튼 위치 설정 (2026-04-28: 그룹화 — fixed 는 .in-right-group / .in-playback-controls 가 담당)
+    // 여기선 ttsBtn 의 maxWidth 만 반응형 조정
     const updateButtonPositions = () => {
         const mob = isMobile();
-        ttsBtn.style.right = '20px';
         ttsBtn.style.maxWidth = mob ? '' : '180px';
-
-        // 토글 스위치 위치 설정 (좌측)
-        ttsToggleContainer.style.left = '20px';
     };
 
     // 리사이즈 핸들러
@@ -480,11 +478,48 @@ const initUI = () => {
         ttsStatusSpan.textContent = '○';
     }
 
-    // 버튼 컨테이너를 DOM에 먼저 추가 (auto-move 오류와 무관하게 버튼 표시 보장)
+    // 2026-04-28: 우측 그룹 (TTS 위치 + 자동이동 토글) + 좌측 재생 컨트롤
+    // 우측 그룹: ttsToggleContainer (왼쪽) + ttsBtn (오른쪽) - 그룹 자체가 fixed
+    const rightGroup = document.createElement('div');
+    rightGroup.className = 'in-right-group';
+    rightGroup.append(ttsToggleContainer, ttsBtn);
+
+    // 좌측 재생 컨트롤 위젯 (always show — 정지 상태에서도 ▶ 로 재생 시작 가능)
+    const playbackControls = document.createElement('div');
+    playbackControls.className = 'in-playback-controls';
+
+    const makePlaybackBtn = (cls, label, onclick) => {
+        const b = document.createElement('button');
+        b.className = `in-playback-btn ${cls}`;
+        b.type = 'button';
+        b.innerHTML = label;
+        // iOS Safari 호환: 단순 click 만 사용 (ontouchstart preventDefault + b.click() 패턴은
+        // display:flex 버튼 + 작은 사이즈 조합에서 터치→클릭 디스패치 실패 사례 있음)
+        b.addEventListener('click', onclick);
+        return b;
+    };
+    const prevBtn = makePlaybackBtn('in-playback-prev', '⏮', () => window.ttsPlayer?.previous?.());
+    const playBtn = makePlaybackBtn('in-playback-play', '▶', () => window.ttsPlayer?.togglePlayPause?.());
+    const nextBtn = makePlaybackBtn('in-playback-next', '⏭', () => window.ttsPlayer?.next?.());
+    playbackControls.append(prevBtn, playBtn, nextBtn);
+
+    // 재생 상태에 따른 ▶/⏸ 토글 (500ms 폴링 — 단순/안정. 이벤트 wiring 보다 견고)
+    const updatePlayBtnState = () => {
+        const st = window.ttsPlayer?.state;
+        const audio = st?.audioElement;
+        const isPlaying = !!(st && st.isPlaying && !st.isPaused && !st.isStopped && audio && !audio.paused);
+        playBtn.innerHTML = isPlaying ? '⏸' : '▶';
+        playBtn.classList.toggle('in-playing', isPlaying);
+    };
+    updatePlayBtnState();
+    const playStateInterval = setInterval(updatePlayBtnState, 500);
+    cleanupHandlers.push(() => clearInterval(playStateInterval));
+
+    // 버튼 컨테이너를 DOM에 추가 (auto-move 오류와 무관하게 표시 보장)
     updateButtonPositions();
     const buttonContainer = document.createElement('div');
     buttonContainer.className = 'integrated-ui-buttons-container';
-    buttonContainer.append(ttsBtn, ttsToggleContainer);
+    buttonContainer.append(rightGroup, playbackControls);
     document.body.appendChild(buttonContainer);
 
     // ================================================================
