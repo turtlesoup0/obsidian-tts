@@ -5,6 +5,19 @@
 // input: { pages } - dv.pages() 결과
 // ============================================
 
+// ============================================================
+// SPEC-COLDSTART-FIX (2026-05-08): ready Promise 노출
+// ------------------------------------------------------------
+// tts-engine 의 비동기 IIFE 가 dv.view 의 동기 평가가 끝난 *후* 도 진행 중이라
+// tts-ui 가 즉시 호출되면 ttsPlayer.state 가 undefined 라 UI 가 빈 상태로 끝남.
+// _ttsPlayerReady Promise 를 외부에 노출해, tts-ui 가 await 으로 초기화 완료까지
+// 대기하도록 한다 (initializeTTSPlayer 끝부분에서 _ttsPlayerReadyResolve 호출).
+// 첫 진입 외 재진입 시점에는 이미 resolved 된 Promise 가 유지되어 즉시 통과.
+// ============================================================
+if (typeof window._ttsPlayerReady === 'undefined') {
+    window._ttsPlayerReady = new Promise(r => { window._ttsPlayerReadyResolve = r; });
+}
+
 // 가드 패턴: 중복 로드 방지
 // Dataview 리렌더링 시 async 모듈 로드 대기 중 재진입 방지를 위해
 // 동기 _ttsEngineLoading 플래그로 경쟁 차단
@@ -36,7 +49,16 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         window.ttsLog?.('✅ [tts-engine] 모듈 로드 시도 완료');
 
         // 모듈 로드 성공/실패와 무관하게 항상 초기화
-        initializeTTSPlayer();
+        try {
+            initializeTTSPlayer();
+        } finally {
+            // SPEC-COLDSTART-FIX: 초기화 종료 신호 (실패해도 await 가 풀리도록 finally)
+            try {
+                window.ttsPlayer = window.ttsPlayer || {};
+                window.ttsPlayer.ready = Promise.resolve();
+                window._ttsPlayerReadyResolve?.();
+            } catch (_) {}
+        }
     })();
 
     // Initialization function (called after modules load)
@@ -267,9 +289,11 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                     const nextCacheKey = prefetched.cacheKey;
 
                     // 다음 URL 생성 및 설정
+                    // 2026-05-05 누수 수정: _ttsSetAudioUrl 사용으로 이전 Blob URL 자동 revoke
+                    // (직접 _currentAudioUrl 할당 시 옛 URL 매핑이 leak 되던 문제)
                     const nextUrl = URL.createObjectURL(nextBlob);
                     reader._currentAudioBlob = nextBlob;
-                    reader._currentAudioUrl = nextUrl;
+                    window._ttsSetAudioUrl(nextUrl);
                     reader.currentIndex = nextIndex;
                     reader.lastPlayedIndex = nextIndex;
                     reader._prefetchedNext = null;
@@ -381,10 +405,11 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                     // Recovery path: Blob URL 무효화 시 _currentAudioBlob에서 URL 재생성
                     if (reader._currentAudioBlob) {
                         try {
+                            // 2026-05-05 누수 수정: _ttsSetAudioUrl 사용으로 이전 URL 자동 revoke
                             const newUrl = URL.createObjectURL(reader._currentAudioBlob);
                             audio.src = newUrl;
                             audio.playbackRate = reader.playbackRate;
-                            reader._currentAudioUrl = newUrl;
+                            window._ttsSetAudioUrl(newUrl);
                             await audio.play();
                             reader._wasPlayingBeforeInterruption = false;
                             // Media Session 상태 복원
@@ -732,9 +757,10 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                 reader._prefetchedNext = null;
 
                 // 즉시 재생 (sync 경로, async 0)
+                // 2026-05-05 누수 수정: _ttsSetAudioUrl 사용으로 이전 Blob URL 자동 revoke
                 const nextUrl = URL.createObjectURL(nextBlob);
                 reader._currentAudioBlob = nextBlob;
-                reader._currentAudioUrl = nextUrl;
+                window._ttsSetAudioUrl(nextUrl);
                 reader.currentIndex = nextIndex;
                 reader.lastPlayedIndex = nextIndex;
                 reader.audioElement.src = nextUrl;
@@ -912,6 +938,23 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     window.ttsPlayer.speakNote = async function(index) {
         const reader = window.ttsPlayer.state;
         const cacheManager = window.serverCacheManager;
+
+        // 2026-05-12: 셔플 진단용 재생 히스토리 ring buffer (최대 30곡)
+        // window.ttsPlayer.diagnoseShuffle() 로 검사 가능. 사용자 직접 random 성 검증용.
+        try {
+            const page = reader.pages?.[index];
+            if (page) {
+                reader._playHistoryRing = reader._playHistoryRing || [];
+                reader._playHistoryRing.unshift({
+                    t: new Date().toLocaleTimeString(),
+                    idx: index,
+                    cursor: reader.shuffleCursor,
+                    name: page.file?.name || '?',
+                    folder: page.file?.folder || ''
+                });
+                if (reader._playHistoryRing.length > 30) reader._playHistoryRing.length = 30;
+            }
+        } catch (_) {}
 
         // 로딩 플래그 ON — ttsPlayer.togglePlayPause 이중 클릭 방어 활성화
         // 모든 퇴장 경로(empty pages / isStopped / play 성공 / catch)에서 false로 리셋됨
@@ -1350,6 +1393,80 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         return (reader.currentIndex + 1 >= reader.pages.length) ? 0 : reader.currentIndex + 1;
     };
 
+    /**
+     * 셔플 random 성 진단 — 사용자가 콘솔에서 호출.
+     * window.ttsPlayer.diagnoseShuffle()
+     * 출력:
+     *   - shuffle ON/OFF + cycle 진행
+     *   - 최근 30곡 재생 히스토리 (시간/인덱스/도메인)
+     *   - 도메인별 빈도 (편향 확인)
+     *   - 연속 같은 폴더 등장 카운트
+     */
+    window.ttsPlayer.diagnoseShuffle = function() {
+        const reader = window.ttsPlayer.state;
+        if (!reader) { console.log('❌ ttsPlayer.state 없음'); return; }
+        const recent = reader._playHistoryRing || [];
+        const order = reader.shuffleOrder || [];
+        const head = {
+            shuffle: reader.shuffle ? 'ON' : 'OFF',
+            pages_total: (reader.pages || []).length,
+            originalPages: (reader.originalPages || []).length,
+            domainFilter: reader.domainFilter || '(none)',
+            shuffleCursor: reader.shuffleCursor,
+            cycleProgress: order.length ? `${(reader.shuffleCursor ?? -1) + 1}/${order.length}` : '-',
+            currentIndex: reader.currentIndex,
+            recentSize: recent.length
+        };
+
+        // 도메인(폴더) 빈도
+        const folderCount = {};
+        recent.forEach(r => {
+            const dom = (r.folder || '').split('/')[2] || r.folder || '(root)';
+            folderCount[dom] = (folderCount[dom] || 0) + 1;
+        });
+
+        // 연속 같은 도메인 등장 횟수
+        let consecutive = 0;
+        for (let i = 1; i < recent.length; i++) {
+            const a = (recent[i-1].folder || '').split('/')[2];
+            const b = (recent[i].folder || '').split('/')[2];
+            if (a && a === b) consecutive++;
+        }
+
+        console.log('🔀 [Shuffle Diagnosis]');
+        console.table(head);
+        console.log('\n📜 최근 재생 (최신순):');
+        console.table(recent.map(r => ({
+            time: r.t,
+            idx: r.idx,
+            cursor: r.cursor,
+            name: r.name,
+            domain: (r.folder || '').split('/')[2] || ''
+        })));
+        console.log('\n📊 도메인 빈도 (최근 30곡 중):');
+        console.table(folderCount);
+        console.log(`\n🔁 연속 같은 도메인 등장: ${consecutive}회 (전체 ${recent.length - 1} 쌍 중)`);
+        console.log(`\n💡 해석:`);
+        console.log(`  - shuffle ON 이고 cycleProgress 가 ${order.length} 미만 → 같은 노트 재등장 없음 (보장)`);
+        console.log(`  - 도메인 분포가 불균등 (예: 보안 ${Math.round((folderCount['보안'] || 0) / recent.length * 100)}%) 하면 같은 도메인 연속 등장 가능 — random 정상`);
+        console.log(`  - 같은 *노트* 가 2회 이상 나오면 알고리즘 회귀 — recent[*].idx 중복 검사`);
+
+        // 중복 인덱스 자동 감지
+        const idxSeen = new Set();
+        const dups = [];
+        recent.forEach(r => {
+            if (idxSeen.has(r.idx)) dups.push(r);
+            else idxSeen.add(r.idx);
+        });
+        if (dups.length > 0 && reader.shuffle && order.length > recent.length) {
+            console.warn('⚠️ [REGRESSION] 한 cycle 안에서 같은 노트 중복:', dups);
+        } else {
+            console.log(`✓ 최근 ${recent.length}곡 중 중복 인덱스 없음 (정상)`);
+        }
+
+        return { head, folderCount, consecutive, recent, order: order.slice(0, 10) };
+    };
+
     window.ttsPlayer.setShuffle = function(enabled) {
         const reader = window.ttsPlayer.state;
         reader.shuffle = !!enabled;
@@ -1495,6 +1612,18 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         const reader = window.ttsPlayer.state;
         if (!reader) return;
 
+        // 2026-05-05 누수 수정: MediaSession action handler 정리
+        // 4개 핸들러가 closure 로 audio + reader + ttsPlayer 참조를 잡고 있어
+        // null 로 치환하지 않으면 cleanup 후에도 참조 잔존 (페이지 reload 시점이라 영향 작지만 위생)
+        try {
+            if (navigator.mediaSession && typeof navigator.mediaSession.setActionHandler === 'function') {
+                ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto', 'seekbackward', 'seekforward', 'stop']
+                    .forEach(action => {
+                        try { navigator.mediaSession.setActionHandler(action, null); } catch (_) { /* unsupported action */ }
+                    });
+            }
+        } catch (e) { /* mediaSession 미지원 환경 */ }
+
         // 새로운 컴포넌트 정리
         if (window.audioWatchdog) {
             window.audioWatchdog.stop();
@@ -1599,6 +1728,12 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     } // End of initializeTTSPlayer()
 } // End of if (!window.ttsPlayer)
 
+// SPEC-COLDSTART-FIX: 재진입 시 (이미 ttsPlayer.state 채워진 상태) ready 도 resolved 보장
+if (window.ttsPlayer?.state) {
+    if (!window.ttsPlayer.ready) window.ttsPlayer.ready = Promise.resolve();
+    try { window._ttsPlayerReadyResolve?.(); } catch (_) {}
+}
+
 // ============================================
 // pages 배열 설정 (input으로 전달받음)
 // 비동기 초기화 완료 전에는 ttsPlayer.state가 없을 수 있음 → 옵셔널 체이닝 사용
@@ -1610,14 +1745,25 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
 if (input && input.pages && window.ttsPlayer?.state) {
     const _state = window.ttsPlayer.state;
     const _isActivelyPlaying = _state.isPlaying && _state.pages && _state.pages.length > 0;
+    const _alreadyInit = !!(_state.pages && _state.pages.length > 0);
+    // pages 가 *실제로* 바뀌었나? domainFilter 적용 시 _state.pages 는 줄어있으니 originalPages 기준.
+    const _basePages = (_state.originalPages && _state.originalPages.length) ? _state.originalPages : _state.pages;
+    const _pagesChanged = _alreadyInit && (_basePages.length !== input.pages.length);
 
     if (_isActivelyPlaying) {
         // 재생 중: 외부 재렌더링으로 인한 state 교체 차단
         window.ttsLog?.(`⚠️ [tts-engine] 재생 중 Dataview 리렌더 감지 - pages/index overwrite 스킵 (현재 index=${_state.currentIndex})`);
+    } else if (_alreadyInit && !_pagesChanged) {
+        // 2026-05-12: 이미 초기화됨 + pages 동일 → state *전체 보존*.
+        //   정지/일시정지 상태에서 다른 노트 수정으로 TTS 노트가 재평가될 때,
+        //   기존엔 무조건 setShuffle/regenerateShuffleOrder 가 다시 돌아 셔플 order/history/cursor 가
+        //   리셋됐음 → "이전" 버튼 무효 + 같은 노트 재등장 가능. 이제는 보존.
+        window.ttsLog?.(`✓ [tts-engine] 재평가 — state 보존 (이미 초기화, pages 동일: ${input.pages.length}, shuffleCursor=${_state.shuffleCursor})`);
     } else {
+        // 첫 초기화 OR pages 가 실제로 변경됨 → 갱신 + 위치/필터/셔플 복원
         _state.pages = input.pages;
         _state.originalPages = input.pages.slice();  // 원본 스냅샷 갱신 (필터 해제 시 복구용)
-        window.ttsLog(`📚 TTS 엔진에 ${input.pages.length}개 페이지 로드`);
+        window.ttsLog(`📚 TTS 엔진에 ${input.pages.length}개 페이지 로드 (${_pagesChanged ? 'pages 변경됨' : '첫 초기화'})`);
 
         // 마지막 재생 위치 복원
         const savedIndex = localStorage.getItem('ttsPlayer_lastPlayedIndex');
@@ -1627,7 +1773,7 @@ if (input && input.pages && window.ttsPlayer?.state) {
             window.ttsLog(`📍 마지막 재생 위치 복원: ${_state.lastPlayedIndex + 1}번`);
         }
 
-        // 리렌더 시 필터/셔플 재적용
+        // 필터/셔플 재적용 (pages 가 바뀌었으니 order 도 새로 — 이 경우는 어쩔 수 없음)
         if (_state.domainFilter && window.ttsPlayer.setDomainFilter) {
             window.ttsPlayer.setDomainFilter(_state.domainFilter);
         }

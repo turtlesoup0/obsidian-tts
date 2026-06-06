@@ -5,6 +5,20 @@
 // input: { pages, dv } - dv.pages() 결과 및 dv 객체
 // ============================================
 
+// SPEC-COLDSTART-FIX (2026-05-08): tts-engine 의 비동기 IIFE 가 dv.view 의 동기
+// 평가가 끝난 후에도 진행 중인 시점에 진입 가능 → ready Promise 로 대기.
+// 첫 콜드 스타트에서 ttsPlayer.state 가 아직 undefined 라 UI 가 빈 채로 끝나는
+// race condition 방지. ready 가 이미 resolved 면 await 즉시 통과.
+if (window._ttsPlayerReady && typeof window._ttsPlayerReady.then === 'function') {
+    try {
+        // 5초 타임아웃 — IIFE 가 비정상으로 영원히 안 끝나는 상황 대비
+        await Promise.race([
+            window._ttsPlayerReady,
+            new Promise(r => setTimeout(r, 5000))
+        ]);
+    } catch (_) { /* await 실패해도 아래 reader 검사로 폴백 */ }
+}
+
 const reader = window.ttsPlayer?.state;
 if (!reader) {
     window.ttsLog?.('⚠️ ttsPlayer.state 미초기화 - tts-ui 로드 지연');
@@ -53,6 +67,10 @@ const pages = input?.pages || window.ttsPlayer.state?.pages || [];
 // 이전 .tts-container 가 잔존하면 중복 ID(tts-toggle-play-pause-btn, last-played-info, note-row-N)
 // 발생 → document.getElementById 가 stale 요소 반환 → 신규 UI 가 작동 안 함
 dv.container.querySelectorAll('.tts-container').forEach(el => el.remove());
+
+// SPEC-CATEGORY-FILTER-001: 위젯은 TTS 노트 본문이 *직접* 생성 (race / 빈 결과 회귀 차단)
+// tts-ui 는 위젯 생성에 관여하지 않음.
+
 const mainContainer = dv.container.createEl('div', { cls: 'tts-container' });
 
 // ============================================

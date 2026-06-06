@@ -24,6 +24,7 @@
     await loadVaultModule('3_Resource/obsidian/views/integrated-ui/modules/auto-move-manager.js');
     await loadVaultModule('3_Resource/obsidian/views/integrated-ui/modules/position-helpers.js');
     await loadVaultModule('3_Resource/obsidian/views/integrated-ui/modules/integrated-styles.js');
+    await loadVaultModule('3_Resource/obsidian/views/integrated-ui/modules/partial-update.js');
     window.ttsLog?.('✅ [integrated-ui] 모듈 로드 완료');
 
     // 모듈 로드 성공/실패와 무관하게 항상 초기화
@@ -66,7 +67,8 @@ const {
     bookmarkIndex,
     pages,
     savedNoteName,
-    dv: dvRef
+    dv: dvRef,
+    buildRowCells   // SPEC-PARTIAL-UPDATE-001: 행 단위 부분 갱신용 빌더
 } = input;
 
 // 위치 버튼은 TTS_POSITION_READ_ENDPOINT가 있는 노트(통합노트)에서만 표시
@@ -89,7 +91,17 @@ const styleEl = window.createIntegratedStyles({
 // ================================================================
 const cleanupHandlers = [];
 
+// SPEC-CATEGORY-FILTER-001: 위젯은 통합노트 본문이 *직접* 생성 (race / 빈 결과 회귀 차단)
+// integrated-ui 는 위젯 생성에 관여하지 않음 — 본문이 항상 평가되니 확실.
+
 const initUI = () => {
+    // 2026-05-11: 재진입 시 옛 buttonContainer 잔존으로 자동이동 토글 / TTS 버튼 중첩되는 회귀.
+    // cleanupObserver 가 모바일에서 발화 안 되는 경우 대비 — initUI 시작 시 *무조건* 잔존 제거.
+    document.querySelectorAll(
+        '.integrated-ui-buttons-container, .in-right-group, .in-playback-controls, ' +
+        '.in-tts-toggle-container, .in-action-btn'
+    ).forEach(el => el.remove());
+
     // R1.1: 엔드포인트 일치 검증 (TTS v5와 통합 노트가 동일한 엔드포인트 사용 확인)
     window.ttsLog('✅ TTS Position Read Endpoint (통합 노트):', TTS_POSITION_READ_ENDPOINT);
     if (window.playbackPositionManager?.apiEndpoint) {
@@ -127,6 +139,8 @@ const initUI = () => {
         document.querySelectorAll('.in-playback-controls').forEach(b => b.remove());
         document.querySelectorAll('.integrated-ui-buttons-container').forEach(b => b.remove());
     }
+
+    // (위젯은 initUI 밖에서 이미 생성됨 — 빈 결과 시에도 표시 보장)
 
     // 검색/필터 UI
     const searchContainer = document.createElement('div');
@@ -249,6 +263,29 @@ const initUI = () => {
         }
     }
     cleanupHandlers.push(() => rowObserver.disconnect());
+
+    // ================================================================
+    // SPEC-PARTIAL-UPDATE-001: partial-update 가 행 패치 후 호출하는 헬퍼
+    // ================================================================
+    window.__integratedRowObserver = rowObserver;
+    window.__integratedReobserveImages = (row) => {
+        const lazyImgs = row.querySelectorAll('img.lazy-image[data-src]');
+        if (lazyImgs.length === 0) return;
+        const viewport = table.closest('.markdown-preview-view') || table.closest('.view-content') || document.documentElement;
+        const viewportHeight = viewport.clientHeight || window.innerHeight;
+        const viewportRect = viewport.getBoundingClientRect ? viewport.getBoundingClientRect() : { top: 0 };
+        const rect = row.getBoundingClientRect();
+        const relativeTop = rect.top - viewportRect.top;
+        if (relativeTop > -300 && relativeTop < viewportHeight + 300) {
+            loadRowImages(row);
+        } else {
+            rowObserver.observe(row);
+        }
+    };
+    cleanupHandlers.push(() => {
+        if (window.__integratedRowObserver === rowObserver) delete window.__integratedRowObserver;
+        if (window.__integratedReobserveImages) delete window.__integratedReobserveImages;
+    });
 
     // 버그 B 안전망 (2026-04-28): IntersectionObserver root 가 잘못 잡힐 경우 대비
     // window/document 스크롤 이벤트로도 미로드 이미지 스캔 (debounced 150ms, passive)
@@ -503,7 +540,9 @@ const initUI = () => {
     const nextBtn = makePlaybackBtn('in-playback-next', '⏭', () => window.ttsPlayer?.next?.());
     playbackControls.append(prevBtn, playBtn, nextBtn);
 
-    // 재생 상태에 따른 ▶/⏸ 토글 (500ms 폴링 — 단순/안정. 이벤트 wiring 보다 견고)
+    // 재생 상태에 따른 ▶/⏸ 토글
+    // QW3 (2026-05-08): 500ms 폴링 → 2000ms 폴링 + audio 이벤트 wiring 병행.
+    //   audio 이벤트가 잡히는 90% 케이스는 즉시 반영, audio 재생성 같은 edge 는 2초 폴링이 보조.
     const updatePlayBtnState = () => {
         const st = window.ttsPlayer?.state;
         const audio = st?.audioElement;
@@ -512,7 +551,30 @@ const initUI = () => {
         playBtn.classList.toggle('in-playing', isPlaying);
     };
     updatePlayBtnState();
-    const playStateInterval = setInterval(updatePlayBtnState, 500);
+
+    // audio 이벤트 직접 wire — 정지/재생 즉시 반영, 영원 폴링 부담 감소
+    const _wiredAudios = new WeakSet();
+    const wireAudioEvents = (audio) => {
+        if (!audio || _wiredAudios.has(audio)) return;
+        _wiredAudios.add(audio);
+        ['play', 'pause', 'playing', 'ended', 'emptied'].forEach(ev => {
+            audio.addEventListener(ev, updatePlayBtnState);
+        });
+        // removeEventListener 등록은 audio element 가 cloneNode 로 재생성될 때 자동 누락되므로
+        // 명시적 cleanup 은 audio 자체 GC 에 위임 (WeakSet 사용 — 메모리 누수 없음)
+    };
+    const _st = window.ttsPlayer?.state;
+    wireAudioEvents(_st?.audioElement);
+    wireAudioEvents(_st?.audioElementB);
+
+    // 폴링 주기 4배 늘림 (500 → 2000) — audio 재생성 등 edge 케이스 보조용
+    const playStateInterval = setInterval(() => {
+        updatePlayBtnState();
+        // audio element 가 새로 생겼으면 그것에도 wire (idempotent)
+        const stNow = window.ttsPlayer?.state;
+        wireAudioEvents(stNow?.audioElement);
+        wireAudioEvents(stNow?.audioElementB);
+    }, 2000);
     cleanupHandlers.push(() => clearInterval(playStateInterval));
 
     // 버튼 컨테이너를 DOM에 추가 (auto-move 오류와 무관하게 표시 보장)
@@ -709,6 +771,178 @@ const initUI = () => {
         console.warn('[TTS Auto-Move] Init error:', autoMoveError);
     }
 
+    // ================================================================
+    // SPEC-PARTIAL-UPDATE-001: Dataview 자동 리렌더 차단 + 행 단위 부분 갱신
+    // ================================================================
+    let _partialInstallOk = false;
+    try {
+        if (typeof buildRowCells === 'function' && window.IntegratedPartialUpdate) {
+            // SPEC §16: refreshIndex 시 외부 자료구조 동기화 콜백
+            // - currentPageNames / _integratedNotePageFolders: TTS 위치 매칭에 사용
+            // - autoMoveManager: SSE 위치 자동이동의 rows NodeList 동기화
+            const onRefreshSync = (newPages) => {
+                try {
+                    // 1) 검색·TTS 매칭에 쓰는 글로벌 갱신
+                    window.currentPageNames = newPages.map(p => p.file.name);
+                    window._integratedNotePageFolders = newPages.map(p => p.file.folder);
+
+                    // 2) autoMoveManager 의 rows NodeList 갱신 (table 은 closure 변수)
+                    const newRows = Array.from(table.querySelectorAll('tbody tr'));
+                    if (autoMoveManager && typeof autoMoveManager.setUIRefs === 'function') {
+                        autoMoveManager.setUIRefs(autoMoveManager.statusSpan, newRows, autoMoveManager.scrollToRow);
+                    }
+
+                    window.ttsLog?.(`♻️ [onRefresh] currentPageNames(${newPages.length}) + autoMoveManager.rows 동기화`);
+                } catch (e) {
+                    window.ttsLog?.(`⚠️ [onRefresh] sync 실패: ${e.message}`);
+                }
+            };
+
+            const partial = new window.IntegratedPartialUpdate({
+                dv: dvRef,
+                pages,
+                buildRowCells,
+                getRows: () => Array.from(table.querySelectorAll('tbody tr')),
+                app,
+                onRefresh: onRefreshSync
+            });
+            _partialInstallOk = partial.install();
+            if (!_partialInstallOk) {
+                window.ttsLog?.('ℹ️ [PartialUpdate] 비활성 - Dataview 기본 자동 리렌더 사용');
+            }
+        } else {
+            window.ttsLog?.(`ℹ️ [PartialUpdate] 의존성 부족 - buildRowCells:${typeof buildRowCells}, class:${!!window.IntegratedPartialUpdate}`);
+        }
+    } catch (e) {
+        window.ttsLog?.(`⚠️ [PartialUpdate] 부트스트랩 실패: ${e.message}`);
+        console.warn('[PartialUpdate] bootstrap error:', e);
+    }
+
+    // ================================================================
+    // 진단 배지 (2026-05-05): localStorage.partial_diag === 'true' 일 때만 표시.
+    // 콘솔 접근이 어려운 iPad 등을 위해 화면 우하단에 토글 버튼 항상 표시.
+    // ================================================================
+    const _diagEnabled = (() => {
+        try { return localStorage.getItem('partial_diag') === 'true'; } catch (_) { return false; }
+    })();
+    // 기존 배지/토글이 남아있으면 항상 제거 (재초기화)
+    document.querySelectorAll('.integrated-diag-badge, .integrated-diag-toggle').forEach(el => el.remove());
+
+    // 항상 표시되는 토글 버튼 (우하단 작은 아이콘)
+    try {
+        const togglePartialDiag = () => {
+            try {
+                const cur = localStorage.getItem('partial_diag') === 'true';
+                localStorage.setItem('partial_diag', cur ? 'false' : 'true');
+            } catch (_) {}
+            location.reload();
+        };
+        // 2026-05-08: 우하단 → 우상단 이동 (TTS 위치 버튼 그룹 bottom:20px right:20px 과 충돌 회피)
+        // ON 상태에서는 ✕ 버튼 잘 보이게, OFF 상태에서는 거의 안 보이게.
+        const toggleIcon = document.createElement('button');
+        toggleIcon.className = 'integrated-diag-toggle';
+        toggleIcon.type = 'button';
+        if (_diagEnabled) {
+            toggleIcon.style.cssText = 'position:fixed;top:6px;right:6px;font-size:13px;background:rgba(0,0,0,.6);color:#fff;border:1px solid rgba(255,255,255,.25);padding:0;border-radius:50%;cursor:pointer;z-index:99998;width:24px;height:24px;line-height:1;font-family:sans-serif;display:flex;align-items:center;justify-content:center;';
+            toggleIcon.textContent = '✕';
+            toggleIcon.title = '진단 끄기 (재로드)';
+        } else {
+            // 평상시: 6×6 점 + 매우 옅은 색. 우상단 모서리.
+            toggleIcon.style.cssText = 'position:fixed;top:4px;right:4px;width:6px;height:6px;background:rgba(128,128,128,.18);border:none;border-radius:50%;cursor:pointer;z-index:99998;padding:0;font-size:0;';
+            toggleIcon.title = '진단 켜기';
+            toggleIcon.setAttribute('aria-label', '진단 켜기');
+        }
+        toggleIcon.addEventListener('click', togglePartialDiag);
+        document.body.appendChild(toggleIcon);
+        cleanupHandlers.push(() => toggleIcon.remove());
+    } catch (e) {
+        console.warn('[Diag] 토글 버튼 생성 실패:', e);
+    }
+
+    if (_diagEnabled) try {
+        const moduleFiles = ['state-lock.js','auto-move-manager.js','position-helpers.js','integrated-styles.js','partial-update.js'];
+        const moduleStatus = moduleFiles.map(name => {
+            const path = `3_Resource/obsidian/views/integrated-ui/modules/${name}`;
+            const exists = !!app.vault.getAbstractFileByPath(path);
+            return `${name.replace('.js','')}=${exists ? '✓' : '✗'}`;
+        }).join(' ');
+
+        const r = dvRef.component;
+        // 부트스트랩 카운터 (전역) + 인스턴스 ID (renderer 별)
+        window._partialBootstrapCount = (window._partialBootstrapCount || 0) + 1;
+        if (r) r._integratedDiagId = r._integratedDiagId || Math.random().toString(36).slice(2, 5);
+        const bsNum = window._partialBootstrapCount;
+        const instId = r?._integratedDiagId || '?';
+
+        const renderHooked = !!(r && r._integratedOriginalRender && r.render !== r._integratedOriginalRender);
+        const cls = typeof window.IntegratedPartialUpdate;
+        const forceFnType = typeof window.__integratedForceFullReload;
+        const ua = navigator.userAgent || 'unknown';
+        const isIpad = /iPad/i.test(ua) || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua));
+        const platform = isIpad ? 'iPad' : (/iPhone/i.test(ua) ? 'iPhone' : (/Macintosh/i.test(ua) ? 'Mac' : (/Android/i.test(ua) ? 'Android' : 'Unknown')));
+        const time = new Date().toLocaleTimeString();
+
+        const badge = document.createElement('div');
+        badge.className = 'integrated-diag-badge';
+        badge.style.cssText = 'position:fixed;bottom:6px;left:6px;max-width:96vw;max-height:35vh;font-size:10px;line-height:1.4;background:rgba(0,0,0,.82);color:#fff;padding:5px 8px;border-radius:4px;z-index:99999;cursor:pointer;font-family:monospace;white-space:pre;overflow:auto;';
+        badge.title = '클릭하여 닫기';
+
+        const renderBadgeText = () => {
+            const d = window._partialDiag || {};
+            const head = `🔬 ${platform} ${time}→${new Date().toLocaleTimeString()} | bs#${bsNum} inst=${instId} | install=${_partialInstallOk ? '✅' : '❌'} hook=${renderHooked ? '✅' : '❌'} cls=${cls} fn=${forceFnType}`;
+            // 측정 도구 (2026-05-08): JS heap + DOM 노드 카운트 (Chromium 만 performance.memory 지원)
+            let memLine = 'mem: (unsupported in iOS/Safari)';
+            try {
+                const m = performance.memory;
+                if (m) {
+                    const MB = 1048576;
+                    memLine = `mem: ${(m.usedJSHeapSize/MB).toFixed(0)}MB / total ${(m.totalJSHeapSize/MB).toFixed(0)}MB / limit ${(m.jsHeapSizeLimit/MB).toFixed(0)}MB`;
+                }
+            } catch (_) {}
+            let domLine = '';
+            try {
+                const totalDom = document.getElementsByTagName('*').length;
+                const rowCount = table?.querySelectorAll('tbody tr')?.length || 0;
+                const lazyImg = document.querySelectorAll('img.lazy-image[data-src]').length;
+                const loadedImg = document.querySelectorAll('img.lazy-image.loaded').length;
+                domLine = `dom: total=${totalDom} rows=${rowCount} img(lazy/loaded)=${lazyImg}/${loadedImg}`;
+            } catch (_) {}
+            const idx = `idx: pages=${d.pageCount || 0} pathMap=${d.pathMapSize || 0} baseMap=${d.baseMapSize || 0} refresh=${d.refreshCount || 0}`;
+            const evt = `evt: mc.ch=${d.mcChanged || 0} mc.rs=${d.mcResolve || 0} v.mod=${d.vaultModify || 0} leaf=${d.leafChange || 0} scan=${d.scans || 0}`;
+            const ofc = `ofc: entry=${d.ofcEntry || 0} hit=${d.ofcHit || 0}(raw/nfc=${d.ofcNfcHit || 0}/base=${d.ofcBasenameHit || 0}) miss=${d.ofcMiss || 0} pend=${d.ofcPending || 0} type=${d.lastMatchType || '-'}`;
+            const rb = `rb: entry=${d.rbEntry || 0} ok=${d.rbCellOk || 0} stale=${d.rbStalePage || 0} noTr=${d.rbNoTr || 0} noPage=${d.rbNoPage || 0} badTds=${d.rbBadTds || 0} buildErr=${d.rbBuildErr || 0} cellErr=${d.rbCellErr || 0} throw=${d.rbThrow || 0}`;
+            const forceLine = `force: read=${d.rbForceRead || 0}(err=${d.rbReadErr || 0}) reload=${d.rbForceReload || 0}(err=${d.rbReloadErr || 0}) kwSame=${d.lastKwSame === undefined ? '-' : (d.lastKwSame ? '✓' : '✗')}`;
+            const succ = `success: rebuilds=${d.rebuilds || 0} scanRb=${d.scanRebuilds || 0}`;
+            const last = [];
+            if (d.lastFile) last.push(`f:${d.lastFile}`);
+            if (d.lastRebuild) last.push(`rb:${d.lastRebuild}`);
+            if (d.lastError) last.push(`err:${d.lastError.slice(0, 40)}`);
+            if (d.lastBuildErr) last.push(`bErr:${d.lastBuildErr.slice(0, 40)}`);
+            if (d.lastCellErr) last.push(`cErr:${d.lastCellErr.slice(0, 40)}`);
+            const lastLine = last.length ? `last: ${last.join(' | ')}` : 'last: (none)';
+            // sample 비교 줄: 등록된 path vs 발화한 path — 직접 비교로 형식 차이 파악
+            const sampReg = (d.firstRegPath || '').slice(-60);
+            const sampEvt = (d.lastMissPath || d.lastFile || '').slice(-60);
+            const sampLine = `regSample:${sampReg}\nevtSample:${sampEvt} dvOk=${d.lastMissDvOk || '-'} dvP=${(d.lastMissDvPath || '').slice(-50)}`;
+            const lastKwLine = d.lastKwChange ? `kwChg: ${d.lastKwChange}` : '';
+            // miss 분석 줄: 같은 basename 등록 path 와 char-code diff
+            let missAnalysis = '';
+            if (d.lastSimReg !== undefined) {
+                const simShort = (d.lastSimReg || '').length > 60 ? '…' + d.lastSimReg.slice(-60) : d.lastSimReg;
+                missAnalysis = `simReg: ${simShort}\n  ${d.lastSimLen || ''} ${d.lastCharDiff || '(no-diff)'}`;
+            }
+            badge.textContent = [head, memLine, domLine, idx, evt, ofc, rb, forceLine, succ, lastLine, lastKwLine, sampLine, missAnalysis].filter(Boolean).join('\n');
+        };
+        renderBadgeText();
+        const badgeTimer = setInterval(renderBadgeText, 1000);
+
+        badge.onclick = () => { clearInterval(badgeTimer); badge.remove(); };
+        document.body.appendChild(badge);
+        cleanupHandlers.push(() => { clearInterval(badgeTimer); badge.remove(); });
+    } catch (e) {
+        console.warn('[Diag] 진단 배지 생성 실패:', e);
+    }
+
     // 현재 노트가 통합노트인지 확인 (table이 DOM에 있는지로 판단)
     const updateButtonsVisibility = () => {
         const isIntegratedNoteOpen = document.body.contains(table);
@@ -720,37 +954,31 @@ const initUI = () => {
 
     // 2026-04-28: 진단 버튼(diagBtn) 제거 — 회귀 분석 완료, 운영 UI 단순화
 
-    // 노트 전환 감지 (주기적으로 체크)
-    const visibilityCheckInterval = setInterval(() => {
-        // Check if buttonContainer still exists
-        if (!buttonContainer || !document.body.contains(buttonContainer)) {
-            clearInterval(visibilityCheckInterval);
-            window.ttsLog('🔍 [Visibility] Button container removed, stopping visibility check');
-            return;
-        }
-
-        // Check if table still exists in DOM
+    // QW2 (2026-05-08): 500ms 폴링 → active-leaf-change 이벤트로 교체
+    // 모바일 영원 폴링 제거. 사용자가 다른 노트로 전환 시점에만 갱신.
+    const updateButtonVisFromLeaf = () => {
+        if (!buttonContainer || !document.body.contains(buttonContainer)) return;
         const currentTable = dvRef.container?.querySelector('.table-view-table');
         const isTablePresent = currentTable && document.body.contains(currentTable);
-
-        if (!isTablePresent) {
-            buttonContainer.style.display = 'none';
-        } else {
-            buttonContainer.style.display = 'block';
-            updateButtonsVisibility();
-        }
-    }, 500);
-
-    // 정리 핸들러에 추가
+        buttonContainer.style.display = isTablePresent ? 'block' : 'none';
+        if (isTablePresent) updateButtonsVisibility();
+    };
+    updateButtonVisFromLeaf();  // 초기 1회
+    let _leafEventRef = null;
+    try {
+        _leafEventRef = app.workspace.on('active-leaf-change', updateButtonVisFromLeaf);
+    } catch (e) {
+        window.ttsLog?.('⚠️ [QW2] active-leaf-change 등록 실패:', e?.message);
+    }
     cleanupHandlers.push(() => {
-        clearInterval(visibilityCheckInterval);
+        try { if (_leafEventRef) app.workspace.offref(_leafEventRef); } catch (_) {}
     });
 
     // MutationObserver (정리용)
     const cleanupObserver = new MutationObserver(() => {
         if (!document.body.contains(table)) {
             buttonContainer.remove();
-            clearInterval(visibilityCheckInterval);
+            // QW2: visibilityCheckInterval 제거됨 — cleanupHandlers 가 leaf event 정리
             // Manager 정리 (새로운 방식)
             if (autoMoveManager) {
                 autoMoveManager.cleanup();

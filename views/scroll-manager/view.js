@@ -7,6 +7,24 @@
 // 가드 패턴: 중복 로드 방지
 if (!window.scrollPositionManager) {
 
+    // ================================================================
+    // 의존성 자체 로드 (2026-05-04, 재복원 2026-05-05): 통합노트가 단독으로
+    // 열렸을 때 common/device-id.js 가 미로드인 회귀 방지.
+    // ================================================================
+    if (!window.getTTSDeviceId) {
+        try {
+            const _depFile = app.vault.getAbstractFileByPath('3_Resource/obsidian/views/common/device-id.js');
+            if (_depFile) {
+                const _depCode = await app.vault.read(_depFile);
+                new Function(_depCode)();
+            } else {
+                console.warn('[scroll-manager] common/device-id.js 파일을 찾지 못함');
+            }
+        } catch (e) {
+            console.warn('[scroll-manager] device-id 자체 로드 실패:', e.message);
+        }
+    }
+
     // R4: 역호환성 유지 - ConfigResolver 사용 시도
     // Azure 의존성 제거 (2026-04-24) — Cloudflare Tunnel(tts.tech-insight.org)로 이전
     // 주의: 키 이름은 호환성 위해 AZURE_FUNCTION_URL 유지 (값만 Edge 도메인으로 교체)
@@ -39,7 +57,20 @@ if (!window.scrollPositionManager) {
 
         getDeviceId() {
             // 공통 모듈 사용 (common/device-id.js) — 동일 디바이스에 통일된 ID
-            return window.getTTSDeviceId();
+            // 폴백 (2026-05-04): 의존성 모듈 미로드 시에도 throw 없이 동작.
+            if (typeof window.getTTSDeviceId === 'function') return window.getTTSDeviceId();
+            try {
+                let id = localStorage.getItem('ttsPlayer_deviceId');
+                if (!id) {
+                    id = `${navigator.platform || 'unknown'}-${Math.random().toString(36).slice(2, 10)}`;
+                    localStorage.setItem('ttsPlayer_deviceId', id);
+                }
+                console.warn('[scroll-manager] getTTSDeviceId 부재 - 인라인 폴백 사용');
+                return id;
+            } catch (e) {
+                console.warn('[scroll-manager] getDeviceId 폴백 실패:', e.message);
+                return 'unknown-' + Math.random().toString(36).slice(2, 10);
+            }
         }
 
         isCacheValid() {
@@ -90,36 +121,67 @@ if (!window.scrollPositionManager) {
         }
 
         async syncPosition() {
-            const serverData = await this.getPosition();
-            const localData = this.getLocalPosition();
-            if (serverData.timestamp && serverData.timestamp > localData.timestamp) {
-                this.saveLocalPosition(serverData.savedNoteName, serverData.savedIndex, serverData.timestamp);
-                return { noteName: serverData.savedNoteName || '', noteIndex: serverData.savedIndex || -1 };
+            // 2026-05-04: 모바일 환경에서 어떤 단계가 throw 해도 통합노트 본문이
+            // 끊기지 않도록 전체 try/catch.
+            try {
+                const serverData = await this.getPosition();
+                const localData = this.getLocalPosition();
+                if (serverData?.timestamp && serverData.timestamp > localData.timestamp) {
+                    this.saveLocalPosition(
+                        serverData.savedNoteName,
+                        serverData.savedIndex,
+                        serverData.timestamp
+                    );
+                    return {
+                        noteName: serverData.savedNoteName || '',
+                        noteIndex: (typeof serverData.savedIndex === 'number') ? serverData.savedIndex : -1
+                    };
+                }
+                if (localData.timestamp > (serverData?.timestamp || 0) && localData.noteIndex >= 0) {
+                    await this.savePosition(localData.noteName, localData.noteIndex);
+                }
+                return { noteName: localData.noteName, noteIndex: localData.noteIndex };
+            } catch (e) {
+                console.warn('[scroll-manager] syncPosition 실패 - localStorage 폴백:', e.message);
+                const fallback = this.getLocalPosition();
+                return { noteName: fallback.noteName, noteIndex: fallback.noteIndex };
             }
-            if (localData.timestamp > (serverData.timestamp || 0) && localData.noteIndex >= 0) {
-                await this.savePosition(localData.noteName, localData.noteIndex);
-            }
-            return { noteName: localData.noteName, noteIndex: localData.noteIndex };
         }
 
         getLocalPosition() {
-            return {
-                noteName: localStorage.getItem('scroll_lastNoteName') || '',
-                noteIndex: parseInt(localStorage.getItem('scroll_lastNoteIndex') || '-1', 10),
-                timestamp: parseInt(localStorage.getItem('scroll_lastTimestamp') || '0', 10)
-            };
+            // 모바일 옵시디언에서 localStorage 가 일시 차단될 수 있어 try/catch
+            try {
+                return {
+                    noteName: localStorage.getItem('scroll_lastNoteName') || '',
+                    noteIndex: parseInt(localStorage.getItem('scroll_lastNoteIndex') || '-1', 10),
+                    timestamp: parseInt(localStorage.getItem('scroll_lastTimestamp') || '0', 10)
+                };
+            } catch (e) {
+                console.warn('[scroll-manager] getLocalPosition 실패:', e.message);
+                return { noteName: '', noteIndex: -1, timestamp: 0 };
+            }
         }
 
         saveLocalPosition(noteName, noteIndex, timestamp) {
-            localStorage.setItem('scroll_lastNoteName', noteName);
-            localStorage.setItem('scroll_lastNoteIndex', noteIndex.toString());
-            localStorage.setItem('scroll_lastTimestamp', timestamp.toString());
+            // 2026-05-04: 모바일에서 noteIndex/timestamp 가 undefined 인 응답을 받을 때
+            // `.toString()` throw → 통합노트 본문 전체 중단되는 회귀 방지.
+            try {
+                localStorage.setItem('scroll_lastNoteName', String(noteName ?? ''));
+                localStorage.setItem('scroll_lastNoteIndex', String(noteIndex ?? -1));
+                localStorage.setItem('scroll_lastTimestamp', String(timestamp ?? 0));
+            } catch (e) {
+                console.warn('[scroll-manager] saveLocalPosition 실패:', e.message);
+            }
         }
     }
 
-    // 싱글톤 초기화
+    // 싱글톤 초기화 — init 실패해도 본문 흐름이 끊기지 않도록 try/catch
     window.scrollPositionManager = new ServerScrollPositionManager(CONFIG);
-    window.scrollPositionManager.init();
+    try {
+        window.scrollPositionManager.init();
+    } catch (e) {
+        console.warn('[scroll-manager] init 실패 - 폴백 deviceId 로 진행:', e.message);
+    }
 
     // 동적 엔드포인트 갱신 지원 (TASK-006)
     window.scrollPositionManager.refreshEndpoint = function() {

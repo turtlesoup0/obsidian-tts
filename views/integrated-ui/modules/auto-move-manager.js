@@ -36,6 +36,9 @@ if (!window.TTSAutoMoveManager) {
         cleanup() {
             this.disable();
             window.ttsAutoMoveTimers?.delete(this.noteId);
+            // 2026-05-05 누수 수정: ttsAutoMoveStates 의 noteId entry 도 함께 제거
+            // (set 만 있고 delete 없어 누적되던 문제)
+            window.ttsAutoMoveStates?.delete(this.noteId);
         }
     };
 

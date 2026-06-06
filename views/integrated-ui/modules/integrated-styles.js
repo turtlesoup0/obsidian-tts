@@ -186,9 +186,9 @@ if (!window._integratedStylesLoaded) {
     }
     @media (min-width: ${breakpoints.tablet}px) {
         .dataview.table-view-table thead th:nth-child(1),
-        .dataview.table-view-table tbody td:nth-child(1) { width: 40% !important; }
+        .dataview.table-view-table tbody td:nth-child(1) { width: 30% !important; }
         .dataview.table-view-table thead th:nth-child(2),
-        .dataview.table-view-table tbody td:nth-child(2) { width: 30% !important; }
+        .dataview.table-view-table tbody td:nth-child(2) { width: 40% !important; }
         .dataview.table-view-table thead th:nth-child(3),
         .dataview.table-view-table tbody td:nth-child(3) { width: 30% !important; display: table-cell !important; }
         .in-action-btn { bottom: 20px; }
@@ -200,9 +200,9 @@ if (!window._integratedStylesLoaded) {
     @media (min-width: ${breakpoints.mobile}px) and (max-width: ${breakpoints.tablet - 1}px) {
         .dataview.table-view-table tbody tr { contain-intrinsic-size: auto 200px; }
         .dataview.table-view-table thead th:nth-child(1),
-        .dataview.table-view-table tbody td:nth-child(1) { width: 50% !important; }
+        .dataview.table-view-table tbody td:nth-child(1) { width: 40% !important; }
         .dataview.table-view-table thead th:nth-child(2),
-        .dataview.table-view-table tbody td:nth-child(2) { width: 50% !important; }
+        .dataview.table-view-table tbody td:nth-child(2) { width: 60% !important; }
         .dataview.table-view-table thead th:nth-child(3),
         .dataview.table-view-table tbody td:nth-child(3) { display: none !important; }
         .in-action-btn { bottom: 20px; }
