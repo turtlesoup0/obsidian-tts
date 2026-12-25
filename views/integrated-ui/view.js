@@ -95,13 +95,6 @@ const cleanupHandlers = [];
 // integrated-ui 는 위젯 생성에 관여하지 않음 — 본문이 항상 평가되니 확실.
 
 const initUI = () => {
-    // 2026-05-11: 재진입 시 옛 buttonContainer 잔존으로 자동이동 토글 / TTS 버튼 중첩되는 회귀.
-    // cleanupObserver 가 모바일에서 발화 안 되는 경우 대비 — initUI 시작 시 *무조건* 잔존 제거.
-    document.querySelectorAll(
-        '.integrated-ui-buttons-container, .in-right-group, .in-playback-controls, ' +
-        '.in-tts-toggle-container, .in-action-btn'
-    ).forEach(el => el.remove());
-
     // R1.1: 엔드포인트 일치 검증 (TTS v5와 통합 노트가 동일한 엔드포인트 사용 확인)
     window.ttsLog('✅ TTS Position Read Endpoint (통합 노트):', TTS_POSITION_READ_ENDPOINT);
     if (window.playbackPositionManager?.apiEndpoint) {
@@ -124,6 +117,17 @@ const initUI = () => {
     if (rows.length === 0) {
         return;
     }
+
+    // 2026-06: 재진입 시 옛 buttonContainer 잔존으로 자동이동 토글 / TTS 버튼 중첩되는 회귀.
+    // cleanupObserver 가 모바일에서 발화 안 되는 경우 대비 — *무조건* 잔존 제거.
+    // [중요] sweep 은 반드시 위 table/rows 가드 통과 이후(재생성이 확정된 시점)에 실행한다.
+    //   가드보다 먼저 sweep 하면, PartialUpdate 재렌더 중 테이블이 아직 안 그려진 상태로
+    //   재실행될 때 보이던 버튼을 지운 뒤 early-return 해 버려 버튼이 사라진다
+    //   (teardown 로그 없이 소멸 → TTS 노트 갔다 와야 복귀). 회귀 가드: button-sweep-ordering.test.js
+    document.querySelectorAll(
+        '.integrated-ui-buttons-container, .in-right-group, .in-playback-controls, ' +
+        '.in-tts-toggle-container, .in-action-btn'
+    ).forEach(el => el.remove());
 
     // 가드: 이미 초기화된 경우 기존 UI 전체 제거 후 재생성
     const existingContainer = table.parentNode.querySelector('.in-search-container');
