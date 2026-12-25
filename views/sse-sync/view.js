@@ -6,7 +6,15 @@
 // 가드 패턴: 중복 로드 방지
 if (!window.sseSyncManager) {
 
-    const FALLBACK_EDGE_SERVER = 'http://100.107.208.106:5051';
+    // BUG-09 (2026-07-31): Edge 서버 URL 은 common/constants.js 가 유일한 진실원.
+    // 이전엔 여기 하드코딩된 값을 쓰다 보니, TTS 노트를 먼저 열었는지에 따라
+    // (= window.ttsEndpointConfig.edgeServerUrl 이 주입됐는지에 따라) 접속 대상이 달라졌다.
+    const resolveEdgeServerUrl = () =>
+        (window.TTS_CONSTANTS?.getEdgeServerUrl?.() || 'http://100.107.208.106:5051');
+
+    // SMELL-06 (2026-07-31): 비가드 console.log 다수 → ttsLog 로 통일.
+    // 에러/경고만 항상 출력한다 (프로덕션 콘솔 소음 제거).
+    const log = (...args) => window.ttsLog?.('[sse-sync]', ...args);
 
     window.sseSyncManager = {
         // SSE 연결 상태
@@ -16,6 +24,9 @@ if (!window.sseSyncManager) {
 
         // 엣지서버 URL
         edgeServerUrl: null,
+
+        // visibilitychange 리스너 중복 등록 방지
+        _visibilityWired: false,
 
         // 연결 재시도 설정 (지수 백오프)
         reconnectAttempts: 0,
@@ -72,24 +83,21 @@ if (!window.sseSyncManager) {
          * Edge-First: ConfigResolver 불필요 (Obsidian webview에서 로드 불가)
          */
         async init(edgeServerUrl = null) {
-            this.edgeServerUrl = edgeServerUrl
-                || window.ttsEndpointConfig?.edgeServerUrl
-                || window.ObsidianTTSConfig?.edgeServerUrl
-                || FALLBACK_EDGE_SERVER;
+            this.edgeServerUrl = (edgeServerUrl || resolveEdgeServerUrl()).replace(/\/$/, '');
 
             if (!this.edgeServerUrl) {
-                console.log('⚠️ Edge server URL 미설정');
+                console.warn('⚠️ [sse-sync] Edge server URL 미설정');
                 this.connectionMode = 'offline';
                 return false;
             }
 
-            console.log(`🚀 SSE Sync Manager 초기화: ${this.edgeServerUrl}`);
+            log(`🚀 초기화: ${this.edgeServerUrl}`);
 
             // 엣지서버 상태 확인
             const isHealthy = await this.checkEdgeServerHealth();
 
             if (!isHealthy) {
-                console.log('⚠️ Edge 서버 미응답 - 자동 복구 모드');
+                log('⚠️ Edge 서버 미응답 - 자동 복구 모드');
                 this.connectionMode = 'offline';
                 this.scheduleRecoveryCheck();
                 return false;
@@ -101,7 +109,7 @@ if (!window.sseSyncManager) {
             if (success) {
                 this.initPageVisibility();
                 this.connectionMode = 'sse';
-                console.log('✅ SSE 활성 - 실시간 동기화 모드');
+                log('✅ SSE 활성 - 실시간 동기화 모드');
             } else {
                 this.connectionMode = 'offline';
                 this.scheduleRecoveryCheck();
@@ -116,9 +124,10 @@ if (!window.sseSyncManager) {
         async checkEdgeServerHealth() {
             try {
                 const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 3000);
+                const timeoutMs = window.TTS_CONSTANTS?.TIMEOUTS?.HEALTH_CHECK_MS ?? 3000;
+                const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-                const response = await fetch(`${this.edgeServerUrl}/health`, {
+                const response = await fetch(`${this.edgeServerUrl}${window.TTS_CONSTANTS?.PATHS?.health ?? '/health'}`, {
                     method: 'GET',
                     signal: controller.signal
                 });
@@ -127,14 +136,33 @@ if (!window.sseSyncManager) {
 
                 if (response.ok) {
                     const data = await response.json();
-                    console.log('✅ Edge server health check:', data);
+                    log('✅ Edge server health check:', data);
                     return true;
                 }
                 return false;
             } catch (error) {
-                console.log('❌ Edge server health check failed:', error.message);
+                log('❌ Edge server health check failed:', error.message);
                 return false;
             }
+        },
+
+        /**
+         * 기존 EventSource 를 확실히 닫는다.
+         * BUG-05 (2026-07-31): close 하지 않고 참조만 교체하면 옛 EventSource 가
+         * *네이티브 자동 재연결* 을 계속 수행 → 연결/이벤트 중복. 재연결은
+         * 아래 수동 지수 백오프로 일원화한다.
+         */
+        closeEventSource() {
+            const es = this.playbackEventSource;
+            if (!es) return;
+            try {
+                es.onopen = null;
+                es.onerror = null;
+                es.close();
+            } catch (e) {
+                console.warn('⚠️ [sse-sync] EventSource close 실패:', e.message);
+            }
+            this.playbackEventSource = null;
         },
 
         /**
@@ -142,27 +170,32 @@ if (!window.sseSyncManager) {
          * onopen/onerror 이벤트 기반으로 연결 성공/실패를 정확히 판단
          */
         async connect() {
+            // BUG-05: 진입 시 기존 소스를 반드시 정리 (visibilitychange 재연결 누수 차단)
+            this.closeEventSource();
+
             try {
                 return await new Promise((resolve) => {
-                    const CONNECTION_TIMEOUT = 5000;
+                    const CONNECTION_TIMEOUT = window.TTS_CONSTANTS?.TIMEOUTS?.SSE_CONNECT_MS ?? 5000;
                     let settled = false;
 
                     const timeout = setTimeout(() => {
                         if (settled) return;
                         settled = true;
-                        console.error('❌ SSE 연결 타임아웃 (5초)');
+                        console.warn(`⚠️ [sse-sync] 연결 타임아웃 (${CONNECTION_TIMEOUT}ms)`);
+                        this.closeEventSource();
                         resolve(false);
                     }, CONNECTION_TIMEOUT);
 
-                    this.playbackEventSource = new EventSource(
-                        `${this.edgeServerUrl}/api/events/playback`
+                    const source = new EventSource(
+                        `${this.edgeServerUrl}${window.TTS_CONSTANTS?.PATHS?.events ?? '/api/events/playback'}`
                     );
+                    this.playbackEventSource = source;
 
-                    this.playbackEventSource.addEventListener('playback', (e) => {
+                    source.addEventListener('playback', (e) => {
                         this.handlePlaybackEvent(e);
                     });
 
-                    this.playbackEventSource.onopen = () => {
+                    source.onopen = () => {
                         if (settled) return;
                         settled = true;
                         clearTimeout(timeout);
@@ -175,30 +208,35 @@ if (!window.sseSyncManager) {
                         if (this.connectionMode !== 'sse' || wasDisconnected) {
                             this.connectionMode = 'sse';
                             this.notifySSEStateChange(true);
-                            if (wasDisconnected) {
-                                console.log('🔄 SSE 재연결 완료');
-                            }
+                            if (wasDisconnected) log('🔄 SSE 재연결 완료');
                         }
 
-                        console.log('🟢 SSE 연결 성공 - 실시간 동기화 활성');
+                        log('🟢 SSE 연결 성공 - 실시간 동기화 활성');
                         resolve(true);
                     };
 
-                    this.playbackEventSource.onerror = (error) => {
+                    source.onerror = (error) => {
+                        // 스테일 소스의 뒤늦은 에러는 무시 (이미 교체됨)
+                        if (this.playbackEventSource !== source) return;
+
                         if (!settled) {
                             settled = true;
                             clearTimeout(timeout);
-                            console.error('❌ SSE 연결 실패:', error);
+                            console.warn('⚠️ [sse-sync] 연결 실패');
+                            this.closeEventSource();
                             resolve(false);
                         } else {
                             // 연결 후 발생한 에러 (연결 끊김)
-                            console.error('❌ SSE 연결 에러:', error);
+                            // 즉시 close → 네이티브 자동 재연결 차단 후 수동 백오프로 일원화
+                            console.warn('⚠️ [sse-sync] 연결 끊김 - 재연결 예약');
+                            this.closeEventSource();
                             this.handleConnectionError();
                         }
                     };
                 });
             } catch (error) {
-                console.error('❌ SSE 연결 예외:', error);
+                console.error('❌ [sse-sync] 연결 예외:', error);
+                this.closeEventSource();
                 return false;
             }
         },
@@ -238,8 +276,14 @@ if (!window.sseSyncManager) {
                     return;
                 }
 
-                this.lastReceivedTimestamp = data.timestamp || Date.now();
-                console.log('📥 SSE playback update received:', data);
+                // BUG-05 (2026-07-31): timestamp 없는 이벤트로 lastReceivedTimestamp 를
+                // 갱신하면 안 된다. 로컬 시계(Date.now())를 기준선으로 삼는 순간,
+                // 시계 오차/전송 지연으로 그보다 과거인 *정상* 서버 타임스탬프가
+                // 전부 위 필터에 걸려 드롭된다.
+                if (data.timestamp) {
+                    this.lastReceivedTimestamp = data.timestamp;
+                }
+                log('📥 playback update received:', data);
 
                 // 필수 필드 검증
                 if (data.lastPlayedIndex === undefined || data.lastPlayedIndex < 0) {
@@ -279,7 +323,7 @@ if (!window.sseSyncManager) {
                     }
                 }));
 
-                console.log(
+                log(
                     `🔄 Synced from SSE: index=${data.lastPlayedIndex}, ` +
                     `note="${data.noteTitle}", device=${data.deviceId}`
                 );
@@ -301,7 +345,7 @@ if (!window.sseSyncManager) {
                 if (foundIndex !== -1) {
                     targetIndex = foundIndex;
                     if (foundIndex !== lastPlayedIndex) {
-                        console.log(
+                        log(
                             `📊 인덱스 불일치 감지: ` +
                             `서버 index=${lastPlayedIndex}, ` +
                             `로컬 index=${foundIndex}, ` +
@@ -317,7 +361,7 @@ if (!window.sseSyncManager) {
                 window.highlightCurrentSentence();
             }
 
-            console.log(`✅ UI 업데이트: index=${targetIndex}, note="${noteTitle || 'N/A'}"`);
+            log(`✅ UI 업데이트: index=${targetIndex}, note="${noteTitle || 'N/A'}"`);
             return targetIndex;
         },
 
@@ -339,18 +383,19 @@ if (!window.sseSyncManager) {
                 const jitter = Math.random() * 1000;
                 const delay = Math.round(exponentialDelay + jitter);
 
-                console.log(
+                log(
                     `🔄 SSE 재연결 대기... (${this.reconnectAttempts}/${this.maxReconnectAttempts}) ${delay}ms 후`
                 );
 
+                // connect() 가 진입 시 기존 소스를 닫으므로 disconnect() 를 부르지 않는다
+                // (disconnect 는 복구 타이머까지 정리해서 자동 복구 경로와 충돌했음)
                 setTimeout(() => {
-                    this.disconnect();
                     this.connect().catch(error => {
-                        console.error('❌ SSE 재연결 실패:', error);
+                        console.error('❌ [sse-sync] 재연결 실패:', error);
                     });
                 }, delay);
             } else {
-                console.log('❌ SSE 재연결 한도 초과 - 자동 복구 모드 전환');
+                console.warn('⚠️ [sse-sync] 재연결 한도 초과 - 자동 복구 모드 전환');
                 this.connectionMode = 'offline';
                 this.scheduleRecoveryCheck();
             }
@@ -362,8 +407,8 @@ if (!window.sseSyncManager) {
         scheduleRecoveryCheck() {
             if (this.recoveryCheckInterval) return; // 중복 방지
 
-            const RECOVERY_INTERVAL = 60000; // 60초
-            console.log(`🔍 자동 복구 모드: ${RECOVERY_INTERVAL / 1000}초마다 서버 상태 확인`);
+            const RECOVERY_INTERVAL = window.TTS_CONSTANTS?.INTERVALS?.SSE_RECOVERY_CHECK_MS ?? 60000;
+            log(`🔍 자동 복구 모드: ${RECOVERY_INTERVAL / 1000}초마다 서버 상태 확인`);
 
             this.recoveryCheckInterval = setInterval(async () => {
                 if (this.connectionMode !== 'offline') {
@@ -374,14 +419,14 @@ if (!window.sseSyncManager) {
 
                 const isHealthy = await this.checkEdgeServerHealth();
                 if (isHealthy) {
-                    console.log('✅ Edge 서버 복구 감지 - SSE 재연결 시도');
+                    log("✅ Edge 서버 복구 감지 - SSE 재연결 시도");
                     clearInterval(this.recoveryCheckInterval);
                     this.recoveryCheckInterval = null;
                     this.reconnectAttempts = 0;
                     const success = await this.connect();
                     if (success) {
                         this.connectionMode = 'sse';
-                        console.log('✅ SSE 자동 복구 완료');
+                        log("✅ SSE 자동 복구 완료");
                     }
                 }
             }, RECOVERY_INTERVAL);
@@ -404,16 +449,13 @@ if (!window.sseSyncManager) {
          * SSE 연결 해제
          */
         disconnect() {
-            console.log('🔌 SSE 연결 해제...');
+            log("🔌 SSE 연결 해제...");
 
             if (this.isConnected) {
                 this.notifySSEStateChange(false);
             }
 
-            if (this.playbackEventSource) {
-                this.playbackEventSource.close();
-                this.playbackEventSource = null;
-            }
+            this.closeEventSource();
 
             // 복구 타이머 정리
             if (this.recoveryCheckInterval) {
@@ -430,11 +472,16 @@ if (!window.sseSyncManager) {
          * 연결 끊긴 경우에만 visible 복귀 시 재연결
          */
         initPageVisibility() {
+            if (this._visibilityWired) return;  // 재진입 시 리스너 중복 등록 방지
+            this._visibilityWired = true;
+
             const handleVisibilityChange = () => {
+                // BUG-05: connect() 가 진입 시 기존 소스를 close 하므로
+                // 여기서 참조만 교체돼 옛 EventSource 가 살아남던 누수는 해소됨
                 if (!document.hidden && !this.isConnected) {
-                    console.log('📱 Page visible + SSE 끊김 감지 - 재연결');
+                    log('📱 Page visible + SSE 끊김 감지 - 재연결');
                     this.reconnectAttempts = 0;
-                    this.connect();
+                    this.connect().catch(e => console.warn('⚠️ [sse-sync] 복귀 재연결 실패:', e.message));
                 }
             };
 

@@ -1,23 +1,27 @@
 /**
- * Regression test: button sweep ordering in integrated-ui/view.js
+ * Regression test: floating TTS widget ownership in integrated-ui/view.js
  *
- * Bug (2026-06): The currently-playing TTS position buttons intermittently
- * vanished in the integrated note and only reappeared after opening a TTS
- * note and returning.
+ * ── History ──────────────────────────────────────────────────────────────
+ * Original bug (2026-06): the fixed TTS control buttons intermittently vanished
+ * in the integrated note and only reappeared after opening a TTS note and
+ * returning. Root cause at the time: initUI() unconditionally swept ALL button
+ * containers from document.body at its very start, and only THEN checked table
+ * readiness (`if (!table) return;`). A re-entry that bailed early wiped the
+ * visible buttons without recreating them.
  *
- * Root cause: initUI() unconditionally swept ALL button containers from
- * document.body at its very start, and only THEN checked table readiness
- * (`if (!table) return;`). During PartialUpdate-driven re-renders the table
- * is frequently not yet rendered when a fresh block execution runs initUI,
- * so the sweep wiped the visible buttons and the early-return skipped
- * recreation — no teardown log, buttons gone until the next successful render.
+ * The original fix was an ORDERING constraint (sweep must come after the guard).
+ * This test used to assert that ordering.
  *
- * Fix invariant: the unconditional sweep MUST run only after the table-readiness
- * guards pass (i.e. right before we actually rebuild the UI), so a re-entry that
- * bails early leaves the existing working buttons intact.
+ * ── Superseded by BUG-17 (2026-07-31) ────────────────────────────────────
+ * The widget is no longer created by initUI at all. It lives in
+ * `common/floating-tts-controls.js` as a global singleton created once,
+ * independent of the table and of rows.length. That removes the whole class of
+ * "swept and not recreated" regressions — there is nothing to sweep, because
+ * initUI never rebuilds the widget.
  *
- * This is a pure-source structural test (no jsdom) so it runs in the default
- * Jest node environment and directly guards the real view.js file.
+ * So the invariant this file guards has changed:
+ *   OLD: "sweep must run after the table-readiness guard"
+ *   NEW: "initUI must not create or destroy singleton-owned widget DOM at all"
  *
  * Run with: npx jest views/integrated-ui/__tests__/view.button-sweep-ordering.test.js
  */
@@ -28,33 +32,76 @@ const path = require('path');
 const SRC_PATH = path.join(__dirname, '..', 'view.js');
 const src = fs.readFileSync(SRC_PATH, 'utf8');
 
-describe('integrated-ui initUI: button sweep ordering', () => {
-    // Index of the unconditional document.body button sweep.
-    const sweepIdx = src.indexOf("'.integrated-ui-buttons-container, .in-right-group");
+// 싱글톤이 소유하는 위젯 DOM 의 클래스들
+const SINGLETON_OWNED = [
+    'integrated-ui-buttons-container',
+    'in-right-group',
+    'in-playback-controls',
+    'in-tts-toggle-container',
+    'in-action-btn'
+];
 
-    // Index of the FIRST `const table = ...; if (!table)` block — this is the
-    // initUI table-readiness guard (the later occurrences are waitForTable /
-    // readyTable at the bottom of the file).
-    const guardIdx = src.search(
-        /const table = dvRef\.container\.querySelector\('\.table-view-table'\);\s*\n\s*if \(!table\)/
-    );
+describe('integrated-ui: 위젯 소유권은 FloatingTTSControls 싱글톤에 있다 (BUG-17)', () => {
 
-    it('locates both the sweep and the table-readiness guard in view.js', () => {
-        expect(sweepIdx).toBeGreaterThan(-1);
-        expect(guardIdx).toBeGreaterThan(-1);
+    it('initUI 는 싱글톤 소유 위젯 요소를 제거하지 않는다', () => {
+        // `document.querySelectorAll('<selector>').forEach(... remove())` 형태로
+        // 싱글톤 소유 클래스를 지우는 코드가 남아 있으면 위젯이 파괴된다.
+        const removalCalls = src.match(/querySelectorAll\((['"`])([^'"`]+)\1\)[\s\S]{0,120}?remove\(\)/g) || [];
+
+        const offenders = removalCalls.filter(call =>
+            SINGLETON_OWNED.some(cls => call.includes(cls))
+        );
+
+        expect(offenders).toEqual([]);
     });
 
-    it('runs the unconditional button sweep AFTER the table-readiness guard', () => {
-        // If the sweep precedes the guard, a not-ready re-entry destroys the
-        // visible buttons without recreating them (the reported regression).
-        expect(sweepIdx).toBeGreaterThan(guardIdx);
+    it('initUI 는 위젯 컨테이너를 직접 생성하지 않는다', () => {
+        expect(src).not.toMatch(/className\s*=\s*'integrated-ui-buttons-container'/);
+        expect(src).not.toMatch(/document\.body\.appendChild\(buttonContainer\)/);
     });
 
-    it('still keeps the sweep BEFORE the search-container dedup block (dedup intent preserved)', () => {
-        // The sweep must precede UI (re)creation so duplicate buttons from a
-        // prior execution are cleared right before rebuilding.
-        const rebuildIdx = src.indexOf("searchContainer.className = 'in-search-container'");
-        expect(rebuildIdx).toBeGreaterThan(-1);
-        expect(sweepIdx).toBeLessThan(rebuildIdx);
+    it('재생 컨트롤 버튼(⏮ ▶ ⏭)을 직접 만들지 않는다 — 싱글톤 소유', () => {
+        expect(src).not.toContain("'in-playback-prev'");
+        expect(src).not.toContain("'in-playback-next'");
+        expect(src).not.toContain("makePlaybackBtn");
+    });
+
+    it('위젯은 initUI 밖(테이블 가드보다 앞)에서 ensure/mount 된다', () => {
+        const ensureIdx = src.indexOf('FloatingTTSControls?.ensure(');
+        const initUIIdx = src.indexOf('const initUI = () => {');
+
+        expect(ensureIdx).toBeGreaterThan(-1);
+        expect(initUIIdx).toBeGreaterThan(-1);
+        // rows > 0 에 종속되지 않도록 initUI 정의보다 먼저 실행되어야 한다
+        expect(ensureIdx).toBeLessThan(initUIIdx);
+    });
+
+    it('teardown 은 위젯을 제거하지 않고 표시 판정만 갱신한다', () => {
+        const teardownIdx = src.indexOf('const cleanupObserver = new MutationObserver');
+        expect(teardownIdx).toBeGreaterThan(-1);
+        const teardown = src.slice(teardownIdx, teardownIdx + 1500);
+
+        expect(teardown).not.toContain('buttonContainer.remove()');
+        expect(teardown).toContain('floating.refreshVisibility()');
+    });
+
+    it('검색 컨테이너는 여전히 initUI 소유라 재생성 시 제거한다', () => {
+        // 위젯과 달리 .in-search-container 는 initUI 가 만들고 지우는 게 맞다
+        expect(src).toContain("querySelector('.in-search-container')");
+        expect(src).toContain("searchContainer.className = 'in-search-container'");
+    });
+});
+
+describe('integrated-ui: 표시 판정은 활성 leaf 기준 (BUG-15)', () => {
+
+    it('document.body.contains(table) 기반 표시 판정이 남아 있지 않다', () => {
+        // 백그라운드 탭의 뷰 DOM 이 유지되므로 이 판정은 항상 참이 되어
+        // 다른 노트를 보고 있어도 위젯이 떠 있었다.
+        expect(src).not.toMatch(/style\.display\s*=\s*isIntegratedNoteOpen/);
+        expect(src).not.toMatch(/const isTablePresent = currentTable && document\.body\.contains\(currentTable\)/);
+    });
+
+    it('표시 판정을 싱글톤에 위임한다', () => {
+        expect(src).toContain('floating.refreshVisibility()');
     });
 });

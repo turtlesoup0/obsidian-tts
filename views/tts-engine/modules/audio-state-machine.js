@@ -76,11 +76,18 @@ if (!window.AudioPlaybackStateMachine) {
                     reader.isPaused = false;
                     reader.isStopped = true;
                     break;
-                case 'LOADING':
                 case 'IDLE':
                     reader.isPlaying = false;
                     reader.isPaused = false;
                     reader.isStopped = false;
+                    break;
+                // BUG-03 (2026-07-31): LOADING 은 isStopped 를 건드리지 않는다.
+                // 이전엔 여기서 isStopped=false 로 리셋해서 speakNote 의 정지 가드가
+                // 항상 false(죽은 코드)가 됐고, 로딩 중 정지를 눌러도 재생이 시작됐음.
+                // isStopped 해제는 "사용자 재생 의도"(play/playFrom/next/previous)에서만 수행.
+                case 'LOADING':
+                    reader.isPlaying = false;
+                    reader.isPaused = false;
                     break;
                 case 'ERROR':
                     reader.isPlaying = false;
@@ -160,11 +167,19 @@ if (!window.AudioPlaybackStateMachine) {
         }
 
         setupListeners() {
-            // R1.1: pause 이벤트 - 비정상 중단 감지 (A+B 양쪽 등록)
+            // R1.1: pause 이벤트 - 비정상 중단 감지
+            // BUG-01 (2026-07-31): _ttsGetActiveAudio 가 tts-core 에 정의되면서
+            // 이 검사가 실제로 동작하게 됨 (이전엔 undefined !== audioEl 이 항상 true 라
+            // 조기 return 이 없었고, 대신 아래 조건들만으로 걸러졌음).
+            // 단일 audioElement 전제 — audioElementB(Dual Audio) 잔재 제거.
             const detectAbnormalPause = (audioEl) => {
                 audioEl.addEventListener('pause', () => {
-                    // Dual Audio: 현재 활성 엘리먼트만 감지
+                    // 현재 활성 엘리먼트가 아니면 무시 (cleanup 시 cloneNode 로 교체된 옛 엘리먼트)
                     if (window._ttsGetActiveAudio?.() !== audioEl) return;
+
+                    // 의도적 전환(트랙 교체 / 정지 / 사용자 일시정지) 직후의 pause 는 정상 —
+                    // 엔진이 _ttsSuppressInterrupt() 로 표시한 구간은 스킵 (오탐 → 불필요한 recovery 방지)
+                    if (Date.now() < (window.ttsPlayer.state?._suppressInterruptUntil || 0)) return;
 
                     // iOS 백그라운드 진입 시 OS가 발화하는 pause는 정상 동작 (5838bea/092900e 복원)
                     // INTERRUPTED 로 전이하면 recovery → src 재할당 → iOS 오디오 세션 사망
@@ -180,7 +195,8 @@ if (!window.AudioPlaybackStateMachine) {
                         this.lastInterruptionTime = Date.now();
 
                         if (window.TTS_DEBUG) {
-                            console.log('[InterruptDetector] Abnormal termination detected on', reader._activeAudioIdx, {
+                            console.log('[InterruptDetector] Abnormal termination detected', {
+                                index: reader.currentIndex,
                                 count: this.interruptionCount,
                                 time: new Date(this.lastInterruptionTime).toLocaleTimeString()
                             });
@@ -194,9 +210,6 @@ if (!window.AudioPlaybackStateMachine) {
                 });
             };
             detectAbnormalPause(this.audioElement);
-            // audioElementB도 등록 (Dual Audio 전환 후 B 활성 시 감지)
-            const audioB = window.ttsPlayer.state?.audioElementB;
-            if (audioB) detectAbnormalPause(audioB);
 
             // R1.3: Media Session API interrupt 이벤트 (단일 등록)
             if ('mediaSession' in navigator) {
@@ -277,7 +290,7 @@ if (!window.AudioPlaybackStateMachine) {
         constructor(audioElement, stateMachine) {
             this._fallbackAudioElement = audioElement;
             this.stateMachine = stateMachine;
-            this.timeout = 5000; // R2.4: 5초 타임아웃
+            this.timeout = window.TTS_CONSTANTS?.TIMEOUTS?.RECOVERY_MS ?? 5000; // R2.4
             this.recoveryTimeoutId = null;
         }
 
@@ -438,8 +451,8 @@ if (!window.AudioPlaybackStateMachine) {
         constructor(audioElement, stateMachine) {
             this._fallbackAudioElement = audioElement;
             this.stateMachine = stateMachine;
-            this.checkInterval = 10000; // 10초
-            this.mismatchGracePeriod = 5000; // 5초 유예
+            this.checkInterval = window.TTS_CONSTANTS?.INTERVALS?.WATCHDOG_CHECK_MS ?? 10000;
+            this.mismatchGracePeriod = window.TTS_CONSTANTS?.INTERVALS?.WATCHDOG_GRACE_MS ?? 5000;
             this.mismatchDetectedAt = 0;
             this.timerId = null;
         }

@@ -36,9 +36,8 @@ if (!window.TTSAutoMoveManager) {
         cleanup() {
             this.disable();
             window.ttsAutoMoveTimers?.delete(this.noteId);
-            // 2026-05-05 누수 수정: ttsAutoMoveStates 의 noteId entry 도 함께 제거
-            // (set 만 있고 delete 없어 누적되던 문제)
-            window.ttsAutoMoveStates?.delete(this.noteId);
+            // SMELL-08 (2026-07-31): ttsAutoMoveStates 제거에 따라 해당 delete 도 삭제
+            // (읽는 곳이 없던 Map — 토글 상태는 localStorage + this.enabled 가 진실원)
         }
     };
 

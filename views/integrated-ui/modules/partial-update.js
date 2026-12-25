@@ -39,7 +39,7 @@ if (!window.IntegratedPartialUpdate) {
          * @param {Object} opts
          * @param {Object} opts.dv               DataviewInlineApi 인스턴스
          * @param {Array}  opts.pages            현재 쿼리 결과 (Page[])
-         * @param {Function} opts.buildRowCells  (page, idx) => [col1Md, col2Md, col3Html]
+         * @param {Function} opts.buildRowCells  (page, idx) => [col1Md, col2Md]
          * @param {Function} opts.getRows        () => HTMLTableRowElement[]
          * @param {Object} opts.app              Obsidian App
          */
@@ -104,6 +104,7 @@ if (!window.IntegratedPartialUpdate) {
         /** 재진입 시 외부에서 호출 — 새 pages 로 인덱스 / lastMtimes 갱신 + 외부 자료구조 동기화 */
         refreshIndex(newPages, newBuildRowCells, newGetRows) {
             this.pages = newPages;
+            this.lastCellMd?.clear();  // SPEC-PARTIAL-UPDATE-002: 행 순서가 바뀌면 idx 캐시 무효
             if (typeof newBuildRowCells === 'function') this.buildRowCells = newBuildRowCells;
             if (typeof newGetRows === 'function') this.getRows = newGetRows;
             this._buildIndex(newPages);
@@ -225,6 +226,16 @@ if (!window.IntegratedPartialUpdate) {
 
             window.__integratedForceFullReload = () => this.scheduleFullReload('manual', 0);
             window.__integratedForceMtimeScan = () => this.scanMtimes('manual');
+
+            // BUG-16 (2026-07-31): 이 훅은 *통합노트 전용* 이다.
+            // note-bootstrap.softReload 가 scope 없이 전역 훅을 잡아 쓰면
+            // TTS 읽기 노트의 [✓ 적용] 이 통합노트를 재렌더시키는 크로스노트 오염이 생긴다.
+            // → 'integrated' scope 로만 노출한다.
+            window.TTSNoteBootstrap?.registerReloadHook?.(
+                'integrated',
+                () => this.scheduleFullReload('manual', 0)
+            );
+            renderer.register(() => window.TTSNoteBootstrap?.unregisterReloadHook?.('integrated'));
 
             this.installed = true;
             window.ttsLog?.('✅ [PartialUpdate] 자동 리렌더 차단 + 부분 갱신 활성화 (' + this.pathToIdx.size + '개 행)');
@@ -464,6 +475,16 @@ if (!window.IntegratedPartialUpdate) {
                 if (!D.lastKwSame) D.lastKwChange = `${oldKw.slice(0, 20)}→${newKw.slice(0, 20)}`;
             } catch (_) {}
 
+            // 2026-11-21 (SPEC-PARTIAL-UPDATE-002): 직전 셀 마크다운 — 셀/슬롯 diff 기준.
+            // 캐시가 없으면 옛 page 로 다시 빌드한다 (같은 빌더라 출력이 결정적).
+            if (!this.lastCellMd) this.lastCellMd = new Map();
+            // 캐시는 같은 <tr> 일 때만 유효 (풀 리로드로 표가 새로 그려졌으면 무시)
+            const cached = this.lastCellMd.get(idx);
+            let prevCells = (cached && cached.tr === tr) ? cached.cells : null;
+            if (!prevCells) {
+                try { prevCells = this.buildRowCells(this.pages[idx], idx); } catch (_) { prevCells = null; }
+            }
+
             this.pages[idx] = newPage;
 
             let cells;
@@ -477,16 +498,28 @@ if (!window.IntegratedPartialUpdate) {
             }
 
             const tds = tr.querySelectorAll('td');
-            if (tds.length < 3) {
+            // 2026-08-20: 3단 → 2단. 이전 가드가 `< 3` 이라 2단 테이블에서는 모든 부분
+            // 갱신이 조용히 no-op 이 됐다 (rbBadTds 만 올라가고 화면은 그대로).
+            if (tds.length < 2) {
                 D.rbBadTds = (D.rbBadTds || 0) + 1;
                 D.lastBadTds = `tds=${tds.length}`;
                 return;
             }
 
             try {
-                await this._renderMarkdownToCell(cells[0] || '', tds[0], file.path);
-                await this._renderMarkdownToCell(cells[1] || '', tds[1], file.path);
-                tds[2].innerHTML = cells[2] || '';
+                // 2026-11-21 (SPEC-PARTIAL-UPDATE-002): 셀을 비우고 다시 그리던 방식 →
+                // 바뀐 셀만, 그 안에서도 바뀐 슬롯(정의/키워드 등)만 교체.
+                // 이유: td.empty() 순간 행 높이가 0 이 되고 lazy 이미지가 placeholder 로
+                //       돌아가 스크롤이 튀었다. 필드 하나 고칠 때 행 전체가 깜빡이지 않게 한다.
+                for (const col of [0, 1]) {
+                    const md = cells[col] || '';
+                    if (prevCells && (prevCells[col] || '') === md && tds[col].childNodes.length > 0) {
+                        D.rbCellSkip = (D.rbCellSkip || 0) + 1;
+                        continue;
+                    }
+                    await this._patchCell(md, tds[col], file.path);
+                }
+                this.lastCellMd.set(idx, { tr, cells: [cells[0] || '', cells[1] || ''] });
                 D.rbCellOk = (D.rbCellOk || 0) + 1;
             } catch (e) {
                 D.rbCellErr = (D.rbCellErr || 0) + 1;
@@ -501,6 +534,42 @@ if (!window.IntegratedPartialUpdate) {
             D.lastRebuild = `${idx}:${file.basename}`;
 
             window.ttsLog?.(`🔄 [PartialUpdate] 행 ${idx} 갱신: ${file.basename}`);
+        }
+
+        /**
+         * SPEC-PARTIAL-UPDATE-002: 화면 밖 버퍼에 렌더한 뒤 바뀐 슬롯만 교체한다.
+         *   - 슬롯 구성(클래스 순서)과 슬롯 밖 골격(링크·배지)이 같으면 → 슬롯 단위 교체
+         *   - 다르면 → 셀 전체를 한 번에 스왑 (빈 프레임 없음)
+         *   - 이미지 슬롯은 lazy 로더가 src 를 바꾸므로 data-src 목록으로 비교
+         */
+        async _patchCell(md, td, sourcePath) {
+            const buf = document.createElement('div');
+            await this._renderMarkdownToCell(md, buf, sourcePath);
+
+            const SEL = '.in-cell-lead, .in-cell-def, .in-cell-tags, .in-inline-media, .in-cell-kw';
+            const oldSlots = Array.from(td.querySelectorAll(SEL));
+            const newSlots = Array.from(buf.querySelectorAll(SEL));
+            const sig = (list) => list.map(el => el.className).join('|');
+            const skeleton = (root) => {
+                const c = root.cloneNode(true);
+                c.querySelectorAll(SEL).forEach(el => el.replaceChildren());
+                return c.innerHTML;
+            };
+            const slotKey = (el) => el.classList.contains('in-inline-media')
+                ? Array.from(el.querySelectorAll('img')).map(i => i.getAttribute('data-src') || i.getAttribute('src') || '').join('\n')
+                : el.innerHTML;
+
+            const D = window._partialDiag || {};
+            if (oldSlots.length > 0 && sig(oldSlots) === sig(newSlots) && skeleton(td) === skeleton(buf)) {
+                for (let i = 0; i < newSlots.length; i++) {
+                    if (slotKey(oldSlots[i]) === slotKey(newSlots[i])) continue;
+                    oldSlots[i].replaceWith(newSlots[i]);
+                    D.rbSlotSwap = (D.rbSlotSwap || 0) + 1;
+                }
+                return;
+            }
+            td.replaceChildren(...Array.from(buf.childNodes));
+            D.rbCellSwap = (D.rbCellSwap || 0) + 1;
         }
 
         async _renderMarkdownToCell(md, td, sourcePath) {

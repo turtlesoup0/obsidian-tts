@@ -168,14 +168,51 @@ if (!window.CategoryFilter) {
             const activeCount = this._countActive(cfg);
             const summary = document.createElement('summary');
             summary.style.cssText = 'cursor:pointer;font-weight:500;user-select:none;';
-            let summaryLabel;
-            if (activeCount === 0) summaryLabel = '<span style="color:var(--text-warning, var(--text-muted));font-weight:normal;">(선택 없음 — 0개 결과)</span>';
-            else if (cfg.전체검색?.enabled) summaryLabel = '<span style="color:var(--text-muted);font-weight:normal;">(전체검색)</span>';
-            else {
-                const domLabel = (cfg.도메인 && cfg.도메인.selected) ? `📂${cfg.도메인.selected} · ` : '';
-                summaryLabel = `<span style="color:var(--text-muted);font-weight:normal;">(${domLabel}${activeCount}개 활성)</span>`;
+
+            // 2026-08-20: 접힌 상태에서 "(3개 활성)" 이라고만 적혀 있어 무엇이 켜져 있는지
+            // 매번 펼쳐 봐야 했다. 활성 조건을 칩으로 꺼내 접힌 채로도 읽히게 한다.
+            // (칩은 표시 전용 — 이 위젯은 [적용] 을 눌러야 반영되는 모델이라
+            //  칩에서 바로 끄면 화면과 실제 쿼리가 어긋난다.)
+            const sTop = document.createElement('div');
+            sTop.style.cssText = 'display:flex;align-items:center;gap:6px;';
+            const sTitle = document.createElement('span');
+            sTitle.textContent = '카테고리 필터';
+            const sCount = document.createElement('span');
+            sCount.style.cssText = 'margin-left:auto;font-weight:normal;font-size:12px;color:var(--text-muted);';
+            sCount.textContent = activeCount === 0 ? '선택 없음 — 0개 결과' : `${activeCount}개 활성`;
+            if (activeCount === 0) sCount.style.color = 'var(--text-warning, var(--text-muted))';
+            sTop.append(sTitle, sCount);
+
+            const sChips = document.createElement('div');
+            sChips.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;';
+            const chipCss = 'display:inline-flex;align-items:center;height:22px;padding:0 9px;'
+                + 'border-radius:999px;font-size:11px;font-weight:500;white-space:nowrap;'
+                + 'border:1px solid var(--interactive-accent);color:var(--interactive-accent);'
+                + 'background:var(--background-modifier-hover, var(--background-primary));';
+            const addChip = (text) => {
+                const c = document.createElement('span');
+                c.style.cssText = chipCss;
+                c.textContent = text;
+                sChips.appendChild(c);
+            };
+
+            if (cfg.전체검색?.enabled) {
+                addChip('전체검색');
+            } else {
+                if (cfg.도메인?.selected) addChip(`도메인: ${cfg.도메인.selected}`);
+                if (cfg.기출?.enabled) addChip(`기출 ${cfg.기출.start}~${cfg.기출.end}회`);
+                if (cfg.모의?.enabled) {
+                    const yrs = Array.isArray(cfg.모의.years) ? cfg.모의.years : [];
+                    addChip(yrs.length ? `모의 ${yrs.join(', ')}` : '모의 (연도 미선택)');
+                }
+                if (cfg.출제예상?.enabled) addChip('출제예상');
+                if (cfg.기본토픽?.enabled) addChip('기본토픽');
+                if (cfg.법제도가이드?.enabled) addChip('법·제도·가이드');
+                if (cfg.암기노트?.enabled) addChip('암기노트');
             }
-            summary.innerHTML = `🏷️ 카테고리 필터 ${summaryLabel}`;
+
+            summary.append(sTop);
+            if (sChips.childElementCount > 0) summary.append(sChips);
             details.appendChild(summary);
             // 자동 펼침 정책:
             //   - 활성 0개 → 펼침 (사용자가 선택해야 함 시각적 유도)
@@ -194,7 +231,7 @@ if (!window.CategoryFilter) {
             const scopeBox = document.createElement('div');
             scopeBox.style.cssText = 'border:2px solid var(--interactive-accent);border-radius:6px;padding:10px 12px;background:var(--background-modifier-hover, var(--background-primary));display:flex;flex-direction:column;gap:10px;';
             const scopeTitle = document.createElement('div');
-            scopeTitle.textContent = '📍 검색 범위';
+            scopeTitle.textContent = '검색 범위';
             scopeTitle.style.cssText = 'font-weight:600;font-size:13px;color:var(--interactive-accent);';
             scopeBox.appendChild(scopeTitle);
 

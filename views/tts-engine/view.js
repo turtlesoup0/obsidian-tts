@@ -29,19 +29,19 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
 
     // Load modules (app.vault.read 사용 - Obsidian app:// 프로토콜에서 <script src> 불가)
     (async () => {
-        const loadVaultModule = async (path) => {
-            try {
-                const file = app.vault.getAbstractFileByPath(path);
-                if (file) {
-                    const content = await app.vault.read(file);
-                    new Function(content)();
-                } else {
-                    console.warn(`⚠️ [tts-engine] 모듈 파일 없음 (무시): ${path}`);
+        // SMELL-01: 로더는 tts-core 의 window.TTS.loadVaultModule 단일 구현 사용
+        // (tts-core 미로드 환경 대비 인라인 폴백 유지)
+        const loadVaultModule = window.TTS?.loadVaultModule
+            ? (path) => window.TTS.loadVaultModule(path, 'tts-engine')
+            : async (path) => {
+                try {
+                    const file = app.vault.getAbstractFileByPath(path);
+                    if (file) new Function(await app.vault.read(file))();
+                    else console.warn(`⚠️ [tts-engine] 모듈 파일 없음 (무시): ${path}`);
+                } catch(e) {
+                    console.warn(`⚠️ [tts-engine] 모듈 로드 실패 (무시): ${path}`, e.message);
                 }
-            } catch(e) {
-                console.warn(`⚠️ [tts-engine] 모듈 로드 실패 (무시): ${path}`, e.message);
-            }
-        };
+            };
 
         await loadVaultModule('3_Resource/obsidian/views/common/fetch-helpers.js');
         await loadVaultModule('3_Resource/obsidian/views/tts-engine/modules/audio-state-machine.js');
@@ -93,6 +93,10 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         _prefetchedNext: null,
         _nextTrackPrepared: false,  // iOS 백그라운드 연속 재생: 다음 트랙 전환 완료 플래그
         _src4RetryIndex: -1,  // SRC_NOT_SUPPORTED 무한루프 방지 트래커 (마지막 재시도 인덱스)
+        // BUG-03: speakNote 세대 토큰 — await 중 새 재생 요청/정지가 들어오면 옛 요청을 폐기
+        playRequestId: 0,
+        // BUG-01: 의도적 pause/src 교체 구간 표시 (InterruptDetector 오탐 억제)
+        _suppressInterruptUntil: 0,
         // ============================================
         // 플레이백 모드 (2026-04-24 추가): 도메인 필터 + 랜덤 재생(Case C: shuffle + no-repeat)
         // ============================================
@@ -159,8 +163,24 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         if (!el) return;
         el.onended = null;
         el.onerror = null;
-        if (!el.paused) el.pause();
+        if (!el.paused) {
+            suppressInterrupt();
+            el.pause();
+        }
     }
+
+    // ============================================
+    // BUG-01 보조: 의도적 전환 구간 표시
+    // src 재할당 / 트랙 전환 / 사용자 정지는 pause 이벤트를 발화시키는데,
+    // InterruptDetector 가 이를 "비정상 중단" 으로 오인하면 불필요한 recovery
+    // (src 재할당 → iOS 오디오 세션 위험)가 돌게 된다. 해당 구간을 명시적으로 표시.
+    // ============================================
+    const INTERRUPT_SUPPRESS_MS = window.TTS_CONSTANTS?.PLAYBACK?.INTERRUPT_SUPPRESS_MS ?? 1500;
+    function suppressInterrupt(ms = INTERRUPT_SUPPRESS_MS) {
+        const reader = window.ttsPlayer?.state;
+        if (reader) reader._suppressInterruptUntil = Date.now() + ms;
+    }
+    window._ttsSuppressInterrupt = suppressInterrupt;
 
     // ============================================
     // Blob URL 안전 관리 헬퍼
@@ -225,6 +245,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         const reader = window.ttsPlayer.state;
         const audio = reader.audioElement;
         const dbg = () => window.TTS_DEBUG;
+        const AUTO_NEXT_LEAD_SEC = window.TTS_CONSTANTS?.PLAYBACK?.AUTO_NEXT_LEAD_SEC ?? 0.3;
 
         // --- 1. pause/play 이벤트 리스너 (addEventListener으로 덮어쓰기 방지) ---
         audio.addEventListener('pause', function() {
@@ -271,18 +292,24 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             // duration이 유효하지 않으면 스킵
             if (!duration || !isFinite(duration) || duration === 0) return;
 
-            // 트랙 끝에서 0.3초 전에 다음 트랙으로 전환
+            // 트랙 끝에서 AUTO_NEXT_LEAD_SEC 초 전에 다음 트랙으로 전환
             // iOS 백그라운드에서 오디오 세션 유지를 위해 끝나기 전에 전환
             const timeLeft = duration - currentTime;
-            if (timeLeft <= 0.3 && !reader._nextTrackPrepared) {
-                reader._nextTrackPrepared = true;
-
-                // shuffle 인지 순차인지에 따라 다음 인덱스 결정 (2026-04-24 수정)
-                const nextIndex = window.ttsPlayer._computeAutoNextIndex?.() ??
-                    ((reader.currentIndex + 1 >= reader.pages.length) ? 0 : reader.currentIndex + 1);
+            if (timeLeft <= AUTO_NEXT_LEAD_SEC && !reader._nextTrackPrepared) {
+                // BUG-02 (2026-07-31): peek 은 부작용이 없다.
+                // 이전엔 여기서 _computeAutoNextIndex() 가 shuffleCursor 를 전진시키고
+                // history 에 push 한 뒤, prefetch 미스매치면 아무것도 재생하지 않고 빠져나갔다.
+                // → 뒤이어 onended 가 다시 커서를 전진시켜 한 곡 건너뜀 + "이전" 버튼 오동작.
+                // 이제 실제 전환이 확정된 시점에만 commitNextIndex() 로 커서를 전진시킨다.
+                const nextIndex = window.ttsPlayer.peekNextIndex();
                 const prefetched = reader._prefetchedNext;
 
-                if (prefetched && prefetched.index === nextIndex && prefetched.blob) {
+                if (nextIndex != null && prefetched && prefetched.index === nextIndex && prefetched.blob) {
+                    reader._nextTrackPrepared = true;
+
+                    // 커서 전진 확정 (peek 값과 동일함을 보장)
+                    window.ttsPlayer.commitNextIndex();
+
                     // Prefetch된 blob이 있으면 즉시 전환 (백그라운드에서도 작동)
                     const nextPage = reader.pages[nextIndex];
                     const nextBlob = prefetched.blob;
@@ -299,6 +326,8 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                     reader._prefetchedNext = null;
 
                     // 오디오 요소에 다음 트랙 설정 (현재 트랙이 끝나기 전)
+                    // src 재할당은 pause 이벤트를 유발 → 인터럽트 오탐 억제
+                    suppressInterrupt();
                     audio.src = nextUrl;
                     audio.playbackRate = reader.playbackRate;
 
@@ -313,6 +342,11 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                         // Stale 가드: rAF 대기 중 사용자가 Next/Prev/Stop을 누르면
                         // reader.currentIndex가 이미 다른 값이 됨 → 오래된 UI 덮어쓰기 방지
                         if (reader.currentIndex !== nextIndex) return;
+
+                        // 새 트랙 기준으로 자동 전환 준비 플래그 해제.
+                        // (이전엔 speakNote 에서만 리셋돼서, timeupdate 자동 전환 이후의
+                        //  트랙은 두 번째 자동 전환을 못 하고 onended 경로로만 넘어갔다.)
+                        reader._nextTrackPrepared = false;
 
                         updateNoteHighlight(reader, nextIndex);
                         setupMediaSession(reader, nextPage, nextIndex);
@@ -341,7 +375,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                         }
 
                         // 다음-다음 트랙 prefetch
-                        prefetchNextTrack(reader, window.serverCacheManager, nextIndex);
+                        prefetchNextTrack(reader, window.serverCacheManager);
                     });
 
                     window.ttsLog?.(`🔄 [AutoNext] 자동 전환: [${nextIndex + 1}] ${nextPage.file.name}`);
@@ -479,6 +513,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             }
 
             // 2026-05-04: timeout 30s → 180s — CosyVoice 등 로컬 추론 대응 (긴 한국어 + 영문 약어)
+            // SMELL-09: 값은 common/constants.js TIMEOUTS.TTS_SYNTHESIZE_MS 에서 관리
             const response = await window.fetchWithTimeout(reader.apiEndpoint, {
                 method: 'POST',
                 headers: headers,
@@ -488,7 +523,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                     rate: 1.0,
                     usePaidApi: window.apiKeyConfig.usePaidApi
                 })
-            }, 180000);
+            }, window.TTS_CONSTANTS?.TIMEOUTS?.TTS_SYNTHESIZE_MS ?? 180000);
 
             if (!response.ok) {
                 const errorData = await response.json().catch(() => ({}));
@@ -610,7 +645,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         }
         const currentRow = document.getElementById(`note-row-${index}`);
         if (currentRow) {
-            currentRow.style.background = 'linear-gradient(90deg, rgba(76,175,80,0.2), rgba(76,175,80,0.1))';
+            currentRow.style.background = 'var(--tts-tint, rgba(128,128,128,.16))';
             currentRow.style.fontWeight = 'bold';
         }
     }
@@ -618,10 +653,6 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     // iOS 잠금화면 Media Session API 핸들러 등록
     function setupMediaSession(reader, page, index) {
         if (!('mediaSession' in navigator)) return;
-
-        // 다음 트랙 정보 미리 계산
-        const nextIndex = (index + 1 >= reader.pages.length) ? 0 : index + 1;
-        const nextPage = reader.pages[nextIndex];
 
         navigator.mediaSession.metadata = new MediaMetadata({
             title: page.file.name,
@@ -637,24 +668,8 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             // playbackState 설정 실패는 무시 (일부 브라우저에서 지원하지 않음)
         }
 
-        // 다음 트랙 정보 미리 설정 (iOS 연속 재생 힌트)
-        if (nextPage) {
-            try {
-                const nextMetadata = {
-                    type: 'nexttrack',
-                    title: nextPage.file.name,
-                    artist: 'Azure TTS',
-                    album: `출제예상 (${nextIndex + 1}/${reader.pages.length})`,
-                    artwork: []
-                };
-                // 미디어 세션에 다음 트랙 정보 전달 (지원하는 브라우저만)
-                if (navigator.mediaSession.setNextTrack) {
-                    navigator.mediaSession.setNextTrack(nextMetadata);
-                }
-            } catch (e) {
-                // setNextTrack 실패는 무시
-            }
-        }
+        // SMELL-08 (2026-07-31): navigator.mediaSession.setNextTrack 블록 제거.
+        // 표준/구현 어디에도 없는 API 라 항상 no-op 이었음 (가드 덕에 무해했을 뿐).
 
         navigator.mediaSession.setActionHandler('play', async () => {
             try {
@@ -700,6 +715,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                     prevIdx = r.currentIndex - 1;
                     if (prevIdx < 0) return;  // 첫 트랙에서 prev — 무시 (잠금화면 alert 회피)
                 }
+                r.isStopped = false;  // BUG-03: 사용자 재생 의도 → 정지 플래그 해제
                 await window.ttsPlayer.speakNote(prevIdx);
             } catch (error) {
                 console.error('❌ Media Session previoustrack error:', error);
@@ -711,9 +727,10 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                 const r = window.ttsPlayer.state;
                 if (!r.pages || r.pages.length === 0) return;
 
-                // _computeAutoNextIndex 가 shuffle/seq 자동 처리 (cursor 전진 + history push 포함)
-                const nextIdx = window.ttsPlayer._computeAutoNextIndex?.();
+                // commitNextIndex 가 shuffle/seq 자동 처리 (cursor 전진 + history push 포함)
+                const nextIdx = window.ttsPlayer.commitNextIndex();
                 if (nextIdx == null || nextIdx < 0) return;
+                r.isStopped = false;  // BUG-03: 사용자 재생 의도 → 정지 플래그 해제
                 await window.ttsPlayer.speakNote(nextIdx);
             } catch (error) {
                 console.error('❌ Media Session nexttrack error:', error);
@@ -746,11 +763,20 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
 
             // iOS 잠금화면 fast-play: prefetch blob이 준비되어 있으면
             // async 작업 없이 즉시 src 설정 + play() 호출하여 오디오 세션 유지
-            // shuffle 인지 순차인지에 따라 다음 인덱스 결정 (2026-04-24 수정)
-            const nextIndex = window.ttsPlayer._computeAutoNextIndex?.() ??
-                ((index + 1 >= reader.pages.length) ? 0 : index + 1);
+            // BUG-02: commit 은 정확히 1회만 — peek 으로 판단하고, 아래 두 경로 어디로
+            // 가든 commitNextIndex() 를 딱 한 번 호출해 셔플 커서 이중 전진을 막는다.
+            const peeked = window.ttsPlayer.peekNextIndex();
             const prefetched = reader._prefetchedNext;
-            if (prefetched && prefetched.index === nextIndex && prefetched.blob) {
+            const canFastPlay = peeked != null && prefetched && prefetched.index === peeked && prefetched.blob;
+
+            const nextIndex = window.ttsPlayer.commitNextIndex();
+            if (nextIndex < 0) {
+                reader.isLoading = false;
+                updateToggleButtonState(false);
+                return;
+            }
+
+            if (canFastPlay) {
                 const nextPage = reader.pages[nextIndex];
                 const nextBlob = prefetched.blob;
                 const nextCacheKey = prefetched.cacheKey;
@@ -763,6 +789,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                 window._ttsSetAudioUrl(nextUrl);
                 reader.currentIndex = nextIndex;
                 reader.lastPlayedIndex = nextIndex;
+                suppressInterrupt();
                 reader.audioElement.src = nextUrl;
                 reader.audioElement.playbackRate = reader.playbackRate;
 
@@ -803,7 +830,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                     }
 
                     // 다음-다음 트랙 prefetch
-                    prefetchNextTrack(reader, window.serverCacheManager, nextIndex);
+                    prefetchNextTrack(reader, window.serverCacheManager);
 
                     window.ttsLog(`⚡ [FastPlay] iOS fast-play 성공: [${nextIndex + 1}] ${nextPage.file.name}`);
                     return;
@@ -817,7 +844,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             }
 
             // 기존 경로: prefetch 없거나 fast-play 실패 시
-            // nextIndex 는 L706 의 _computeAutoNextIndex() 결과 (shuffle/순차 고려됨) (2026-04-24 수정)
+            // nextIndex 는 위 commitNextIndex() 결과 (shuffle/순차 고려 + 커서 전진 완료)
             window.ttsPlayer.speakNote(nextIndex);
         };
 
@@ -897,9 +924,14 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     }
 
     // 다음 트랙 오디오 미리 가져오기 (비동기, 실패해도 무시)
-    async function prefetchNextTrack(reader, cacheManager, index) {
+    // BUG-02b (2026-07-31): 이전엔 shuffle 을 무시하고 항상 index+1 을 프리페치해서
+    // shuffle 모드에서는 prefetch 미스매치가 *기본 경로* 였고, 그 결과 자동 전환마다
+    // 셔플 커서 이중 전진 버그가 매 트랙 재현됐다. 이제 peekNextIndex() 를 사용한다.
+    async function prefetchNextTrack(reader, cacheManager) {
         try {
-            const nextIdx = (index + 1 >= reader.pages.length) ? 0 : index + 1;
+            const nextIdx = window.ttsPlayer.peekNextIndex();
+            // shuffle 사이클 끝(다음 커밋 시 재셔플)이면 예측 불가 → 프리페치 스킵
+            if (nextIdx == null) return;
             const nextPage = reader.pages[nextIdx];
             if (!nextPage) return;
 
@@ -938,6 +970,20 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     window.ttsPlayer.speakNote = async function(index) {
         const reader = window.ttsPlayer.state;
         const cacheManager = window.serverCacheManager;
+
+        // ============================================
+        // BUG-03 (2026-07-31): 정지 가드 + 세대 토큰
+        // - 정지 가드는 LOADING 전이 *앞* 에 둔다. 이전엔 뒤에 있어서
+        //   syncReaderFlags('LOADING') 이 isStopped 를 지운 뒤 검사 → 항상 false(죽은 코드).
+        // - 토큰은 await(캐시 해결/네트워크, 수 초 소요 가능) 이후 재검사에 사용.
+        //   로딩 중 사용자가 정지/다음곡을 눌러도 옛 요청이 재생을 시작하지 못하게 한다.
+        // ============================================
+        if (reader.isStopped) {
+            window.ttsLog?.(`⏹️ [speakNote] 정지 상태 - 재생 요청 무시 (index=${index})`);
+            reader.isLoading = false;
+            return;
+        }
+        const playToken = ++reader.playRequestId;
 
         // 2026-05-12: 셔플 진단용 재생 히스토리 ring buffer (최대 30곡)
         // window.ttsPlayer.diagnoseShuffle() 로 검사 가능. 사용자 직접 random 성 검증용.
@@ -981,11 +1027,6 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             return;
         }
 
-        if (reader.isStopped) {
-            reader.isLoading = false;
-            return;
-        }
-
         // 리스트 끝 → 처음부터 반복 재생
         if (index >= reader.pages.length) {
             window.ttsLog('🔄 리스트 끝 → 처음부터 반복 재생');
@@ -1024,10 +1065,18 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
                 cacheManager, reader, page, index
             });
 
+            // BUG-03: await 이후 재검사 — 로딩 중 정지/새 재생 요청이 들어왔으면 폐기
+            if (reader.isStopped || playToken !== reader.playRequestId) {
+                window.ttsLog?.(`🚫 [speakNote] 폐기 (stale request): index=${index}, stopped=${reader.isStopped}, token=${playToken}/${reader.playRequestId}`);
+                reader.isLoading = false;
+                return;
+            }
+
             const audioUrl = URL.createObjectURL(audioBlob);
             reader._currentAudioBlob = audioBlob;
             // 이전 URL 자동 revoke (Next/Prev 경로에서 이전 트랙 이미 일시정지됨 → 안전)
             window._ttsSetAudioUrl(audioUrl);
+            suppressInterrupt();
             reader.audioElement.src = audioUrl;
             reader.audioElement.playbackRate = reader.playbackRate;
 
@@ -1048,7 +1097,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             const toggleBtn = document.getElementById('tts-toggle-play-pause-btn');
             if (toggleBtn) {
                 toggleBtn.textContent = '⏸️ 일시정지';
-                toggleBtn.style.background = '#FF9800';
+                toggleBtn.style.background = 'var(--tts-warning, #FF9800)';
             }
 
             // 재생 중 상태 표시
@@ -1073,7 +1122,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             }
 
             // 다음 트랙 미리 가져오기 (비동기, 실패해도 무시)
-            prefetchNextTrack(reader, cacheManager, index);
+            prefetchNextTrack(reader, cacheManager);
 
         } catch (error) {
             console.error('❌ TTS 전체 오류:', error);
@@ -1179,9 +1228,12 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     window.ttsPlayer.pause = function() {
         const reader = window.ttsPlayer.state;
         if (reader.audioElement.src && !reader.audioElement.paused) {
-            reader.audioElement.pause();
+            // BUG-01: 플래그를 pause() *앞* 에 설정 — InterruptDetector 의 pause 리스너가
+            // 먼저 실행되므로, 뒤에 설정하면 사용자 일시정지를 "비정상 중단" 으로 오인한다.
+            // (stop() 이 이미 같은 이유로 플래그 선설정 패턴을 쓰고 있음)
             reader.isPaused = true;
-            reader.isPlaying = false;  // 🔥 추가: 일시정지 시 isPlaying 플래그 업데이트
+            reader.isPlaying = false;
+            reader.audioElement.pause();
 
             // R4: 상태 머신 PAUSED 상태로 전이
             if (window.audioStateMachine) {
@@ -1194,7 +1246,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             const toggleBtn = document.getElementById('tts-toggle-play-pause-btn');
             if (toggleBtn) {
                 toggleBtn.textContent = '▶️ 재생';
-                toggleBtn.style.background = '#4CAF50';
+                toggleBtn.style.background = 'var(--tts-accent, #4CAF50)';
             }
 
             const lastPlayedDiv = document.getElementById('last-played-info');
@@ -1271,10 +1323,10 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         if (toggleBtn) {
             if (isPlaying) {
                 toggleBtn.textContent = '⏸️ 일시정지';
-                toggleBtn.style.background = '#FF9800';
+                toggleBtn.style.background = 'var(--tts-warning, #FF9800)';
             } else {
                 toggleBtn.textContent = '▶️ 재생';
-                toggleBtn.style.background = '#4CAF50';
+                toggleBtn.style.background = 'var(--tts-accent, #4CAF50)';
             }
         }
     }
@@ -1313,7 +1365,7 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         const toggleBtn = document.getElementById('tts-toggle-play-pause-btn');
         if (toggleBtn) {
             toggleBtn.textContent = '▶️ 재생';
-            toggleBtn.style.background = '#4CAF50';
+            toggleBtn.style.background = 'var(--tts-accent, #4CAF50)';
         }
 
         // R4: 모든 노트 행 강조 해제
@@ -1368,11 +1420,43 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     };
 
     // ============================================
-    // 자동 전환용 다음 인덱스 계산 (side-effect 있음: cursor 전진 + history push)
-    // onended / iOS timeupdate 등 auto-advance 경로에서 공통 사용
-    // shuffle ON 이면 shuffleOrder 를 따르고, OFF 면 +1 (wrap to 0)
+    // BUG-02 (2026-07-31): 자동 전환용 다음 인덱스 — peek / commit 분리
+    //
+    // 이전에는 _computeAutoNextIndex() 하나가 "계산 + 커서 전진 + history push" 를
+    // 모두 수행했다. timeupdate 핸들러가 판단 목적으로 호출한 뒤 prefetch 미스매치로
+    // 그냥 리턴하면 커서만 전진한 채 남고, 이어서 onended 가 또 호출 → 커서 2회 전진.
+    // 결과: shuffle 순서에서 한 곡 건너뜀 + shuffleHistory 중복 push("이전" 오동작).
+    //
+    // 계약:
+    //   peekNextIndex()   — 부작용 없음. 다음 인덱스 또는 null(예측 불가).
+    //   commitNextIndex() — 커서 전진 + history push 후 인덱스 반환. 전환 확정 시 1회만.
+    //   peek 이 null 이 아니면 직후의 commit 은 반드시 같은 값을 반환한다.
     // ============================================
-    window.ttsPlayer._computeAutoNextIndex = function() {
+
+    /**
+     * 부작용 없이 다음 인덱스를 조회한다.
+     * @returns {number|null} 다음 인덱스. shuffle 사이클 끝(commit 시 재셔플되어
+     *                        순서를 예측할 수 없음)이거나 pages 가 비면 null.
+     */
+    window.ttsPlayer.peekNextIndex = function() {
+        const reader = window.ttsPlayer.state;
+        if (!reader.pages || reader.pages.length === 0) return null;
+
+        if (reader.shuffle && reader.shuffleOrder && reader.shuffleOrder.length > 0) {
+            const nextCursor = (reader.shuffleCursor ?? -1) + 1;
+            if (nextCursor >= reader.shuffleOrder.length) return null;  // 재셔플 예정 → 예측 불가
+            return reader.shuffleOrder[nextCursor];
+        }
+
+        // 순차 (wrap around)
+        return (reader.currentIndex + 1 >= reader.pages.length) ? 0 : reader.currentIndex + 1;
+    };
+
+    /**
+     * 다음 트랙으로의 전환을 확정한다 (shuffle 커서 전진 + history push).
+     * @returns {number} 다음 인덱스. pages 가 비면 -1.
+     */
+    window.ttsPlayer.commitNextIndex = function() {
         const reader = window.ttsPlayer.state;
         if (!reader.pages || reader.pages.length === 0) return -1;
 
@@ -1391,6 +1475,11 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
 
         // 순차 (wrap around)
         return (reader.currentIndex + 1 >= reader.pages.length) ? 0 : reader.currentIndex + 1;
+    };
+
+    // @deprecated — commitNextIndex 사용. 외부 스크립트/콘솔 호환용 alias.
+    window.ttsPlayer._computeAutoNextIndex = function() {
+        return window.ttsPlayer.commitNextIndex();
     };
 
     /**
@@ -1521,25 +1610,13 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
         cleanupAudioElement(reader.audioElement);
         reader.audioElement.src = '';
 
-        // Shuffle 모드: shuffleOrder 상 cursor 전진
-        if (reader.shuffle && reader.shuffleOrder && reader.shuffleOrder.length > 0) {
-            if (reader.currentIndex >= 0) {
-                reader.shuffleHistory = reader.shuffleHistory || [];
-                reader.shuffleHistory.push(reader.currentIndex);
-            }
-            reader.shuffleCursor = (reader.shuffleCursor ?? -1) + 1;
-            // 한 바퀴 완료 → 자동 재셔플
-            if (reader.shuffleCursor >= reader.shuffleOrder.length) {
-                window.ttsPlayer.regenerateShuffleOrder();
-                reader.shuffleCursor = 0;
-            }
-            const nextIdx = reader.shuffleOrder[reader.shuffleCursor];
-            window.ttsPlayer.speakNote(nextIdx);
-            return;
-        }
+        // BUG-03: 사용자 재생 의도 → 정지 플래그 해제 (LOADING 전이가 더 이상 해주지 않음)
+        reader.isStopped = false;
 
-        // 순차 모드
-        window.ttsPlayer.speakNote(reader.currentIndex + 1);
+        // shuffle/순차 분기는 commitNextIndex 단일 구현 사용 (중복 로직 제거)
+        const nextIdx = window.ttsPlayer.commitNextIndex();
+        if (nextIdx < 0) return;
+        window.ttsPlayer.speakNote(nextIdx);
     };
 
     window.ttsPlayer.previous = function() {
@@ -1554,6 +1631,9 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
             }
             return;
         }
+
+        // BUG-03: 사용자 재생 의도 → 정지 플래그 해제
+        reader.isStopped = false;
 
         // Shuffle 모드: history 스택에서 복원
         if (reader.shuffle) {
@@ -1692,15 +1772,11 @@ if (!window.ttsPlayer && !window._ttsEngineLoading) {
     // ============================================
     // 페이지 언로드 시 자동 정리 (Obsidian 뷰 닫힘 감지)
     // ============================================
-    const originalOnUnload = window.onbeforeunload;
-    window.onbeforeunload = function() {
-        if (window.ttsPlayer.cleanup) {
-            window.ttsPlayer.cleanup();
-        }
-        if (originalOnUnload) {
-            return originalOnUnload.apply(this, arguments);
-        }
-    };
+    // SMELL-10 (2026-07-31): onbeforeunload 프로퍼티 체이닝 → addEventListener 전환.
+    // 프로퍼티 방식은 다른 모듈이 나중에 window.onbeforeunload 를 덮으면 체인이 끊겼다.
+    window.addEventListener('beforeunload', function() {
+        try { window.ttsPlayer?.cleanup?.(); } catch (e) { console.warn('[tts-engine] cleanup 실패:', e.message); }
+    });
     // pages 배열 설정 (비동기 초기화 완료 후 즉시 설정)
     if (input && input.pages) {
         window.ttsPlayer.state.pages = input.pages;

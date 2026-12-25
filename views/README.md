@@ -25,14 +25,16 @@
 ┌─────────────────────────────────────────────────────────────────────┐
 │ 3_Resource/obsidian/views/                                          │
 │                                                                     │
-│  common/                          ─ 공유 유틸 (5 파일)                │
+│  common/                          ─ 공유 유틸 (7 파일)                │
 │  ├ category-filter.js   ★         ─ 카테고리 위젯 + 쿼리 빌더          │
+│  ├ note-bootstrap.js    ★         ─ 노트 본문 공통 부트스트랩           │
+│  ├ floating-tts-controls.js ★     ─ 화면 고정 TTS 위젯 (전역 싱글톤)    │
 │  ├ device-id.js                   ─ 디바이스 고유 ID                  │
-│  ├ fetch-helpers.js               ─ AbortController fetch              │
-│  ├ constants.js                   ─ 상수                              │
+│  ├ fetch-helpers.js               ─ AbortController fetch (유일 정의)  │
+│  ├ constants.js         ★         ─ 엔드포인트/타임아웃 SSOT           │
 │  └ ui-helpers.js                  ─ UI 유틸                           │
 │                                                                     │
-│  tts-core/        ─ 로깅 + fetchWithTimeout (모든 모듈의 첫 의존성)    │
+│  tts-core/        ─ 로깅 + 모듈 로더 + 공통 모듈 부트 (첫 의존성)      │
 │  tts-config/      ─ 운영 모드(local/server/hybrid) + Edge 엔드포인트   │
 │  tts-text/        ─ 발음 사전 + 특수기호 → 자연어 변환                  │
 │  tts-cache/       ─ Offline / Server / Hash 캐시                       │
@@ -56,7 +58,18 @@
 │  kwimg-card/      ─ 토픽 노트 카드 (3 table 정의/리드문/키워드/이미지) │
 │  └ modules/                                                         │
 │    └ partial-update.js  ★        ─ 카드 셀 in-place 교체              │
+│                                                                     │
+│  tts-debug/       ─ 온디맨드 진단 (어느 노트에서도 자동 로드 안 됨)    │
 └─────────────────────────────────────────────────────────────────────┘
+
+> **`tts-debug/` 사용법** (2026-07-31 명시): 통합노트/TTS노트 어느 쪽도 이 뷰를 호출하지
+> 않는다. 문제 진단이 필요할 때 임시 노트에서 아래 한 줄로 로드한다.
+>
+> ```
+> await dv.view("3_Resource/obsidian/views/tts-debug")
+> ```
+>
+> 로드 후 `window.ttsDebug.*` 사용. 상시 로드하지 않는 이유는 모바일 진입 속도 보호.
                                 ↑                                   ↑
                                 │                                   │
                        ┌────────┴───────┐                  ┌────────┴───────┐
@@ -140,8 +153,10 @@ dv.view("3_Resource/obsidian/views/kwimg-card", dv.current())
 |---|---|---|
 | **category-filter.js** | 5종 카테고리 + 전체검색 위젯 / `buildQueryString` | `window.CategoryFilter` |
 | device-id.js | 디바이스 고유 ID 생성·반환 (localStorage 영속) | `window.getTTSDeviceId` |
-| fetch-helpers.js | AbortController + timeout 적용 fetch | `window.fetchWithTimeout` |
-| constants.js | 공유 상수 (Edge URL 등) | `window.TTS_CONSTANTS` |
+| fetch-helpers.js | AbortController + timeout 적용 fetch (**유일 정의** — tts-core 가 로드) | `window.fetchWithTimeout` |
+| **constants.js** | **엔드포인트/타임아웃/매직넘버 SSOT.** Edge 서버 주소는 여기서만 결정 | `window.TTS_CONSTANTS`, `.getEdgeServerUrl()`, `.edgeUrl(key)` |
+| **note-bootstrap.js** | 노트 본문 공통 블록 (콜드스타트 가드 / CategoryFilter 로드·위젯 / 쿼리 빌드 / **scope 별** 소프트 리로드) | `window.TTSNoteBootstrap` |
+| **floating-tts-controls.js** | 화면 고정 TTS 위젯(⏮▶⏭ + 🎙️ + 자동이동 토글). **전역 싱글톤** — 생성 1회, 표시는 활성 *파일 경로* 기준 | `window.FloatingTTSControls` |
 | ui-helpers.js | createTTSButton, isMobileDevice | `window.createTTSButton` |
 
 ### 2.2 TTS 스택 (의존성 순)
@@ -259,6 +274,70 @@ const _queryStr = window.CategoryFilter.buildQueryString(window.CategoryFilter.l
 
 대상: tts-bulk (일괄생성). 다른 화면 가리지 않음 + 백그라운드 진행 + 작업 완료 시 어디서든 알림.
 
+### 3.5 화면 고정 위젯 — 노트 수명주기와 분리된 전역 싱글톤 (2026-07-31)
+
+`.integrated-ui-buttons-container`(⏮▶⏭ + 🎙️ TTS 위치 + 자동이동 토글)는 `document.body` 에
+`position:fixed` 로 붙는 **앱 전체 뷰포트 요소**다. 노트 본문 안이 아니다.
+따라서 노트의 렌더 수명주기에 묶으면 안 된다.
+
+```
+ common/floating-tts-controls.js  (싱글톤 — DOM/CSS/이벤트 소유)
+        ▲ ensure()  1회 생성 (rows·테이블 무관)
+        │ mount({ id, containerEl, onGotoPosition, onToggleAutoMove })
+        │ unmount(id)
+ integrated-ui/view.js  ── "호스트" 로만 참여. 위젯 DOM 을 만들지도 지우지도 않는다.
+```
+
+**표시 규칙 (BUG-15 / BUG-18)**: `activeLeaf.view.file.path === host.filePath` 일 때만.
+
+두 가지를 모두 피해야 한다:
+- `document.body.contains(table)` — 백그라운드 탭/스플릿의 뷰 DOM 이 유지되므로 항상 참.
+  다른 노트를 보고 있어도 위젯이 떠 있다 (BUG-15).
+- `activeLeaf.containerEl.contains(host.containerEl)` + DOM 연결 기준 pruning — 프리뷰가
+  스크롤 아웃 섹션을 detach 하고, 탭 전환 시 지연 뷰의 DOM 이 해제되며, PartialUpdate 가
+  `render` 를 no-op 으로 막으면 재-mount 기회가 없다 → 위젯 영구 소실 (BUG-18).
+
+**파일 경로는 DOM 과 무관한 안정적 신원**이다. 호스트는 명시적 `unmount(id)` 로만 해제하고,
+teardown 은 `releaseHandlers(id)` 로 노트 종속 핸들러만 회수한다.
+`active-leaf-change` 만으로는 *같은 leaf 안에서 파일만 바뀌는* 전환을 놓치므로
+`file-open` / `layout-change` 도 함께 구독한다.
+
+**진단**: 위젯이 안 보이면 콘솔에서 `window.FloatingTTSControls.diagnose()` —
+활성 파일 경로와 등록된 호스트 경로를 비교해 준다.
+
+**얻는 것**
+- 카테고리 0건이어도 위젯 존재 (컨트롤 대상은 `ttsPlayer` 이지 테이블이 아니다)
+- teardown 이 발화해도 위젯이 영구 소실되지 않음 (PartialUpdate 가 `render` 를 no-op 으로
+  막아 dataviewjs 재실행이 안 오는 환경에서도 안전)
+- initUI 가 위젯을 재생성하지 않으므로 sweep 자체가 불필요 → sweep-ordering 회귀 계열 소멸
+
+**주의**: 위젯 CSS 는 `floating-tts-controls.js` 가 자체 소유한다.
+`integrated-styles.js` 는 teardown 시 `styleEl.remove()` 로 사라지므로,
+거기에 위젯 규칙을 되돌려 놓으면 위젯만 남아 무스타일이 된다.
+
+### 3.6 노트별 리로드 훅 — 크로스노트 오염 방지 (2026-07-31)
+
+`window.__integratedForceFullReload` 는 **통합노트 PartialUpdate 소유** 전역 훅이다.
+공용 `softReload()` 가 scope 없이 이 훅을 잡아 쓰면, TTS 읽기 노트의 [✓ 적용]이
+통합노트를 재렌더시킨다 (BUG-16 — 자기 쿼리는 갱신 안 되고 남의 노트만 다시 그림).
+
+```js
+// 등록 (소유 노트가)
+window.TTSNoteBootstrap.registerReloadHook('integrated', () => ...);
+
+// 호출 (반드시 scope 를 넘길 것)
+window.TTSNoteBootstrap.softReload('integrated');  // → 통합노트 전용 훅 (PartialUpdate)
+window.TTSNoteBootstrap.softReload('tts');         // → 훅 없음 → location.reload()
+```
+
+scope 미지정 시 노트별 훅을 건너뛰고 `location.reload()` 로 폴백한다.
+
+> **⚠️ 훅이 없는 노트에 소프트 리로드를 다시 시도하지 말 것 (실기기 검증 2026-07-31).**
+> `dataview:refresh-views` 와 `activeLeaf.rebuildView()` 둘 다 **쿼리는 정상인데
+> `dv.pages()` 가 0건**을 반환해 "총 0개의 노트" 가 뜨고 tts-engine 이 0페이지로 초기화됐다.
+> (콘솔에서 같은 `rebuildView()` 를 직접 호출하면 정상 — [✓ 적용] 경로에서만 실패. 원인 미확정)
+> 자세한 시도/결과는 `CODE-ANALYSIS-2026-07-31.md` §1.5 참조.
+
 ---
 
 ## 4. 글로벌 변수 일람
@@ -302,7 +381,8 @@ const _queryStr = window.CategoryFilter.buildQueryString(window.CategoryFilter.l
 | 글로벌 | 용도 |
 |---|---|
 | `window.ttsAutoMoveTimers` (Map) | noteId → manager 인스턴스 |
-| `window.ttsAutoMoveStates` (Map) | noteId → { enabled } |
+| `window.FloatingTTSControls` | 화면 고정 위젯 싱글톤 (`.ensure()` / `.mount()` / `.unmount()`) |
+| `window.__noteReloadHooks` | scope('integrated'/'tts') → 노트별 리로드 함수 |
 | `window.ttsAutoMoveStateLock` | StateLock 인스턴스 |
 | `window.__integratedPartialInstance` | partial-update 인스턴스 (콘솔 검사용) |
 | `window.__integratedForceFullReload` | 풀 리로드 함수 |
@@ -344,10 +424,15 @@ const _queryStr = window.CategoryFilter.buildQueryString(window.CategoryFilter.l
 
 ## 6. 외부 서버 / 네트워크
 
+> **단일 진실원 (2026-07-31, BUG-09)**: 모든 모듈은 `window.TTS_CONSTANTS.getEdgeServerUrl()`
+> 만 참조한다. 이전에는 통합노트 본문 / constants / tts-config / sse-sync / position-helpers
+> 5곳에 흩어져 있어 "TTS 노트를 먼저 열었는지" 에 따라 접속 대상이 달라졌다.
+> 경로 전환: `localStorage.setItem('tts_edgeServerUrl', 'https://tts.tech-insight.org')`
+
 | 서비스 | URL (예시) | 용도 |
 |---|---|---|
-| Edge 서버 | `https://tts.tech-insight.org` (Cloudflare Tunnel) | TTS 합성 + 캐시 + 재생위치 |
-| Edge 서버 (LAN) | `http://100.107.208.106:5051` (Tailscale) | 같은 망에서 빠른 접근 |
+| Edge 서버 (기본) | `http://100.107.208.106:5051` (Tailscale 직결) | TTS 합성 + 캐시 + 재생위치 |
+| Edge 서버 (대체) | `https://tts.tech-insight.org` (Cloudflare Tunnel) | Tailscale 미연결 시. 응답 100s 제한 주의 |
 | SSE | `${EDGE}/api/sse/playback` | 위치 실시간 동기화 |
 | Position API | `${EDGE}/api/playback-position` | 재생 위치 GET/PUT |
 | Scroll API | `${EDGE}/api/scroll-position` | 스크롤 위치 GET/PUT |
@@ -457,6 +542,70 @@ window.CategoryFilter.load()
 | 2026-05-12 | 일괄생성 진행 패널 fixed 우상단 (iOS sticky 미동작 회귀) |
 | 2026-05-12 | 셔플 진단 도구 + 정지 후 재평가 시 셔플 state 보존 |
 | 2026-05-14 | CategoryFilter: 검색 범위 영역 분리 (전체검색 체크 + 도메인 셀렉트) + 도메인 AND 카테고리 OR 규칙 |
+| 2026-07-31 | **코드 분석 반영 (CODE-ANALYSIS-2026-07-31.md)** — 아래 참조 |
+
+### 2026-07-31 상세 (분석 문서 기반 일괄 수정)
+
+| ID | 내용 | 영향 |
+|---|---|---|
+| BUG-01 | `_ttsGetActiveAudio` / `_ttsEscapeHtml` 를 tts-core 에 정의 (정의 없이 참조만 존재했음) | InterruptDetector 부활, "▶️ 재생 중" 초기 표시 복원, 파일명 이스케이프 실효. 오탐 방지용 `_ttsSuppressInterrupt` 도입 |
+| BUG-02 | `_computeAutoNextIndex` → `peekNextIndex`(무부작용) / `commitNextIndex`(커서 전진) 분리 | shuffle 자동 전환 시 트랙 스킵 + history 오염 해소 |
+| BUG-02b | `prefetchNextTrack` 이 shuffle 순서를 반영 | shuffle 모드 prefetch 적중 |
+| BUG-03 | `playRequestId` 세대 토큰 + 정지 가드를 LOADING 전이 앞으로 이동 | 로딩 중 정지가 실제로 동작 |
+| BUG-04 | 설정 파일을 `dataviewjs` → `json` 데이터로 전환, `await` 후 merge | voice/rate/endpoint 등 설정이 실제로 반영됨 |
+| BUG-05 | SSE: timestamp 없는 이벤트가 기준선을 오염시키지 않도록 + `connect()` 진입 시 기존 소스 close | 이벤트 드롭 / EventSource 중복 재연결 해소 |
+| BUG-06 | Azure fallback 경로 제거 (tts-position, position-helpers) | Edge 실패 시 무의미한 2차 요청 + 10초 대기 제거 |
+| BUG-07 | 캐시 상태 span 의 `text` 를 `attr` 밖으로 | 캐시 컬럼이 실제로 표시됨 |
+| BUG-08 | `initUI` 진입 시 `cleanupHandlers` flush, teardown 후 배열 비움 | resize 리스너 / 2초 타이머 중복 등록 해소 |
+| BUG-09 | Edge URL SSOT → `common/constants.js` | 노트 오픈 순서에 따라 접속 대상이 달라지던 문제 해소 |
+| BUG-10 | 대문자 약어는 대소문자 구분 매칭, 중복 키(CD/API/SDK) 정리, `CV` → 컴퓨터 비전 | 영어 `it`/`ad`/`os` 오치환 해소. **캐시 키 변경** |
+| BUG-11 | `getNoteContent` 이중 클린 제거 (마지막 1회만) | **캐시 키 변경** |
+| BUG-12 | `TTS_OPERATION_MODES` 에 `usageTracking` 추가 | 로컬 모드 사용량 조회 스킵이 실제로 동작 |
+| BUG-13 | `generateCacheKey` 가 발음 프로파일 버전 확정을 대기 | 중복 캐시/미스 해소 |
+| BUG-14 | StateLock 에 세대 카운터 + fail-open 명시 | 밀려난 소유자의 결과가 새 상태를 덮어쓰지 않음 |
+| SMELL-01 | `window.TTS.loadVaultModule` 로 로더 5중 복제 통합 | |
+| SMELL-02 | `common/note-bootstrap.js` 로 두 노트 본문 공통 블록 추출 | 노트 본문 대폭 축소 |
+| SMELL-03 | `fetchWithTimeout` 단일 정의 (fetch-helpers), tts-core 가 로드 | |
+| SMELL-06 | sse-sync 로깅을 `ttsLog` 로 통일 (에러만 항상 출력) | |
+| SMELL-07 | 설정 파일 코드 실행 제거 → 블랙리스트 "보안 검증" 삭제 | |
+| SMELL-08 | dead code 제거: `setNextTrack`, `savePosition`/`gotoPosition`, `ConfigResolver`, `ttsAutoMoveStates`, `AZURE_FUNCTION_URL` 키명 | |
+| SMELL-09 | 매직 넘버 `common/constants.js` 로 중앙화 | |
+| SMELL-10 | `onbeforeunload` 프로퍼티 체이닝 → `addEventListener` | 다른 모듈이 덮어도 cleanup 유지 |
+| SMELL-11 | 카테고리 적용 시 `location.reload()` → `TTSNoteBootstrap.softReload()` | |
+| SMELL-12 | jest 설정 추가 + 신규 테스트 3종 (shuffle peek/commit, stop 레이스, buildQueryString) | 3건 → 102건 |
+| — | `debug-panel.js:52` 문법 오류(`logsDiv?.scrollTop = ...`) 수정 | 파싱 실패로 모듈 전체가 죽어 있었음 |
+| **BUG-15** | 위젯 표시 판정 `document.body.contains(table)` → **활성 leaf 기준**. `file-open`/`layout-change` 구독 보강 | 읽기 노트를 볼 때 통합노트 위젯이 겹쳐 보이던 증상 해소 |
+| **BUG-16** | `softReload(scope)` + 노트별 리로드 훅 레지스트리 | 1차 수정이 만든 회귀: TTS 노트 [✓ 적용]이 통합노트를 재렌더시키던 크로스노트 오염 제거 |
+| **BUG-17** | 위젯을 `common/floating-tts-controls.js` **전역 싱글톤**으로 분리 | rows=0 이어도 위젯 존재, teardown 후 영구 소실 해소, sweep-ordering 회귀 계열 근본 제거 |
+| **BUG-18** | 호스트 신원을 DOM 노드 → **파일 경로**로 교체. DOM 연결 기준 pruning 제거 | 실기기 검증에서 나온 BUG-15/17 1차 수정의 회귀 ("노트로 돌아오면 위젯 없음") 해소 |
+| **BUG-19** | 재생 버튼 첫 클릭 시 **TTS 엔진 지연 로드**(`onEnsureEngine`) | 통합노트 단독 세션에서도 ⏮▶⏭ 동작. 시작 비용은 0 유지 |
+| — | `queryPages()` — Dataview 페이지 인덱스가 안정될 때까지 대기 | 콜드스타트 시 부분 인덱스로 716건→**478건** 렌더되던 문제 해소 |
+| SMELL-11 | **보류(미해결)** — 소프트 리로드 2종 모두 `dv.pages()` 0건 반환 확인, `location.reload()` 유지 | 분석 문서 §1.5 참조 |
+
+> ⚠️ **BUG-10 / BUG-11 은 TTS 산출 텍스트를 바꾼다.** 캐시 키는 산출 텍스트의 해시라
+> 기존 캐시가 전부 미스가 된다. 캐시 관리 → **전체 TTS 일괄 생성** 으로 재생성할 것.
+
+---
+
+## 9.1 테스트
+
+```bash
+cd 3_Resource/obsidian
+npm i -D jest jest-environment-jsdom   # 최초 1회
+npx jest                               # 전체
+npx jest views/tts-engine              # 특정 모듈
+```
+
+`jest.config.js` (jsdom 환경) + `jest.setup.js` (localStorage 목) 가 리포지토리 루트(`3_Resource/obsidian/`)에 있다.
+
+| 테스트 | 지키는 것 |
+|---|---|
+| `views/tts-engine/__tests__/shuffle-peek-commit.test.js` | peek 무부작용 / commit 1회 전진 계약 (BUG-02) |
+| `views/tts-engine/__tests__/stop-race.test.js` | LOADING 이 isStopped 를 리셋하지 않음, await 후 토큰 재검사 (BUG-03) |
+| `views/common/__tests__/category-filter.buildQueryString.test.js` | 쿼리 조합 매트릭스 (특히 "선택 없음 → null") |
+| `views/common/__tests__/floating-tts-controls.test.js` | 싱글톤 1회 생성, **활성 leaf 표시 판정**, 호스트 핸들러 위임 (BUG-15/17) |
+| `views/integrated-ui/__tests__/view.button-sweep-ordering.test.js` | initUI 가 싱글톤 소유 DOM 을 생성/파괴하지 않음 (BUG-17) |
+| `views/integrated-ui/__tests__/*` | 테이블 버튼 race, 자동이동 characterization |
 
 ---
 

@@ -8,6 +8,8 @@
 //
 // 트리거: 시작 20초 후 / Dataview 인덱스 준비 / 정보 관리 기술사 .md 변경·삭제·이름변경 (30초 디바운스)
 // 같은 내용이면 게시 모듈의 서명 비교로 PUT 을 생략한다.
+// 발음 사전 노트(tts-text/TTS 발음 사전.md) 수정 → 사전 다시 읽고 강제 재게시 (텍스트·캐시 키가 바뀌므로).
+// 사전 서명이 마지막 게시 때와 다르면(다른 기기에서 고쳐 동기화된 경우 포함) 시작 시에도 강제 재게시.
 // 명령: "TTS Playlist Sync: 재생목록 지금 게시 (강제)"
 // ============================================
 const { Plugin, Notice } = require('obsidian');
@@ -18,11 +20,15 @@ const DEBOUNCE_MS = 30 * 1000;
 const STARTUP_DELAY_MS = 20 * 1000;
 const RETRY_MS = 60 * 1000;
 const VIEW_ORDER = ['tts-core', 'tts-config', 'tts-text', 'tts-cache', 'tts-playlist'];
+const TERMS_PATH = `${VIEWS}/tts-text/TTS 발음 사전.md`;
+const TERMS_SIG_KEY = 'ttsPlaylist_termsSig';
+const TERMS_DEBOUNCE_MS = 10 * 1000;
 
 module.exports = class TTSPlaylistSync extends Plugin {
     async onload() {
         this.timer = null;
         this.running = false;
+        this.termsDirty = false;
 
         const relevant = (path) => typeof path === 'string' && path.startsWith(ROOT + '/') && path.endsWith('.md');
 
@@ -30,6 +36,12 @@ module.exports = class TTSPlaylistSync extends Plugin {
         this.registerEvent(this.app.metadataCache.on('dataview:index-ready', () => this.schedule(5000, 'index-ready')));
         this.registerEvent(this.app.metadataCache.on('changed', (file) => {
             if (relevant(file?.path)) this.schedule(DEBOUNCE_MS, 'changed');
+        }));
+        this.registerEvent(this.app.vault.on('modify', (file) => {
+            if (file?.path === TERMS_PATH) {
+                this.termsDirty = true;
+                this.schedule(TERMS_DEBOUNCE_MS, 'terms');
+            }
         }));
         this.registerEvent(this.app.vault.on('delete', (file) => {
             if (relevant(file?.path)) this.schedule(DEBOUNCE_MS, 'delete');
@@ -99,6 +111,17 @@ module.exports = class TTSPlaylistSync extends Plugin {
             }
 
             await this.ensureModules();
+
+            // 발음 사전: 수정됐으면 다시 읽고, 마지막 게시 때와 서명이 다르면 강제 게시
+            if (this.termsDirty && typeof window.loadTermReadings === 'function') {
+                this.termsDirty = false;
+                await window.loadTermReadings();
+            }
+            const termsSig = window.TERM_READINGS_SIG || '';
+            if (termsSig && localStorage.getItem(TERMS_SIG_KEY) !== termsSig) {
+                force = true;
+                reason += ' (발음 사전 변경)';
+            }
             const pub = window.ttsPlaylistPublisher;
             const bootstrap = window.TTSNoteBootstrap;
 
@@ -113,6 +136,7 @@ module.exports = class TTSPlaylistSync extends Plugin {
                 return { allPages: pub.allPages(dv), obsPages };
             }, { force, source: 'obsidian-plugin' });
 
+            if (termsSig && result && !result.error && !result.skipped) localStorage.setItem(TERMS_SIG_KEY, termsSig);
             console.log(`[tts-playlist-sync] ${reason}:`, result);
             if (notify) {
                 new Notice(result?.error

@@ -1,7 +1,13 @@
 // ============================================
 // scroll-manager: ServerScrollPositionManager (통합 노트용)
-// 의존성: tts-core, ConfigResolver (TASK-006)
-// input: { config } - AZURE_FUNCTION_URL 포함 CONFIG 객체
+// 의존성: tts-core (window.TTS_CONSTANTS, common/device-id.js)
+// input: { config } - 선택적. 없으면 common/constants.js SSOT 사용.
+//
+// 2026-07-31
+//  - SMELL-08: ConfigResolver 참조 제거. tts-position 주석대로 Obsidian webview 에서는
+//    로드 자체가 불가한 dead code 인데 여기만 잔존해 있었다.
+//  - BUG-09: Edge 서버 주소는 common/constants.js 가 단일 진실원.
+//    통합노트 CONFIG 의 키 이름도 AZURE_FUNCTION_URL → EDGE_BASE_URL 로 정리(구 키 호환 유지).
 // ============================================
 
 // 가드 패턴: 중복 로드 방지
@@ -12,42 +18,39 @@ if (!window.scrollPositionManager) {
     // 열렸을 때 common/device-id.js 가 미로드인 회귀 방지.
     // ================================================================
     if (!window.getTTSDeviceId) {
-        try {
-            const _depFile = app.vault.getAbstractFileByPath('3_Resource/obsidian/views/common/device-id.js');
-            if (_depFile) {
-                const _depCode = await app.vault.read(_depFile);
-                new Function(_depCode)();
-            } else {
-                console.warn('[scroll-manager] common/device-id.js 파일을 찾지 못함');
+        // SMELL-01: tts-core 의 단일 로더 사용 (미로드 시 인라인 폴백)
+        if (window.TTS?.loadVaultModule) {
+            await window.TTS.loadVaultModule('3_Resource/obsidian/views/common/device-id.js', 'scroll-manager');
+        } else {
+            try {
+                const _depFile = app.vault.getAbstractFileByPath('3_Resource/obsidian/views/common/device-id.js');
+                if (_depFile) new Function(await app.vault.read(_depFile))();
+                else console.warn('[scroll-manager] common/device-id.js 파일을 찾지 못함');
+            } catch (e) {
+                console.warn('[scroll-manager] device-id 자체 로드 실패:', e.message);
             }
-        } catch (e) {
-            console.warn('[scroll-manager] device-id 자체 로드 실패:', e.message);
         }
     }
 
-    // R4: 역호환성 유지 - ConfigResolver 사용 시도
-    // Azure 의존성 제거 (2026-04-24) — Cloudflare Tunnel(tts.tech-insight.org)로 이전
-    // 주의: 키 이름은 호환성 위해 AZURE_FUNCTION_URL 유지 (값만 Edge 도메인으로 교체)
-    const CONFIG = input?.config || {
-        AZURE_FUNCTION_URL: window.TTS_CONSTANTS?.EDGE_SERVER_URL || 'https://tts.tech-insight.org'
+    // BUG-09: Edge 서버 base URL 결정 — SSOT 우선, 통합노트 CONFIG 는 오버라이드.
+    // EDGE_BASE_URL(신) / AZURE_FUNCTION_URL(구, 값은 이미 Edge 도메인) 둘 다 수용.
+    const resolveScrollBaseUrl = () => {
+        const fromInput = input?.config?.EDGE_BASE_URL || input?.config?.AZURE_FUNCTION_URL;
+        const base = fromInput || window.TTS_CONSTANTS?.getEdgeServerUrl?.() || 'http://100.107.208.106:5051';
+        return String(base).replace(/\/$/, '');
     };
 
     // ============================================
     // ServerScrollPositionManager 클래스
     // ============================================
     class ServerScrollPositionManager {
-        constructor(config) {
-            // TASK-006: ConfigResolver 통합
-            if (window.ConfigResolver) {
-                this.apiEndpoint = window.ConfigResolver.resolveEndpoint('scroll');
-            } else {
-                // 역호환성: 기존 로직 유지
-                this.apiEndpoint = config.AZURE_FUNCTION_URL + '/api/scroll-position';
-            }
+        constructor() {
+            this.apiEndpoint = resolveScrollBaseUrl()
+                + (window.TTS_CONSTANTS?.PATHS?.scrollPosition ?? '/api/scroll-position');
             this.deviceId = null;
             this.cache = null;
             this.cacheTime = null;
-            this.cacheDuration = 60000; // 60초 캐시 (Azure 비용 절감)
+            this.cacheDuration = window.TTS_CONSTANTS?.INTERVALS?.SCROLL_POSITION_CACHE_MS ?? 60000;
         }
 
         init() {
@@ -176,19 +179,18 @@ if (!window.scrollPositionManager) {
     }
 
     // 싱글톤 초기화 — init 실패해도 본문 흐름이 끊기지 않도록 try/catch
-    window.scrollPositionManager = new ServerScrollPositionManager(CONFIG);
+    window.scrollPositionManager = new ServerScrollPositionManager();
     try {
         window.scrollPositionManager.init();
     } catch (e) {
         console.warn('[scroll-manager] init 실패 - 폴백 deviceId 로 진행:', e.message);
     }
 
-    // 동적 엔드포인트 갱신 지원 (TASK-006)
+    // 동적 엔드포인트 갱신 (localStorage 로 Edge 경로를 바꾼 뒤 등)
     window.scrollPositionManager.refreshEndpoint = function() {
-        if (window.ConfigResolver) {
-            this.apiEndpoint = window.ConfigResolver.resolveEndpoint('scroll');
-            window.ttsLog?.('🔄 Scroll Endpoint refreshed:', this.apiEndpoint);
-        }
+        this.apiEndpoint = resolveScrollBaseUrl()
+            + (window.TTS_CONSTANTS?.PATHS?.scrollPosition ?? '/api/scroll-position');
+        window.ttsLog?.('🔄 Scroll Endpoint refreshed:', this.apiEndpoint);
     };
 
     window.ttsLog('✅ Scroll Position Endpoint:', window.scrollPositionManager.apiEndpoint);

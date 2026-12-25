@@ -24,6 +24,20 @@
 
 if (!window.KwimgPartialUpdate) {
 
+    // 2026-08-20 (3표 → 2컬럼 단일표):
+    //   이전에는 표 3개(정의 / 리드문·해시태그 / 키워드·이미지)의 td 를 필드에 매핑했다.
+    //   통합노트와 같은 2컬럼 한 표로 바꾸면서, 첫 열에 네 필드가 함께 들어간다.
+    //   네 값을 문자열로 이어붙이면 "바뀐 필드만 교체" 단위가 사라져 리드문만 고쳐도
+    //   이미지가 다시 그려진다(SPEC-KWIMG-PARTIAL-002 가 없앴던 스크롤 점프 재발).
+    //   → 셀 안에 필드별 *슬롯 요소*를 두고, 갱신 대상은 td 가 아니라 슬롯으로 잡는다.
+    const SLOTS = [
+        { field: '리드문',   col: 0, tag: 'span', cls: 'in-cell-lead' },
+        { field: '정의',     col: 0, tag: 'span', cls: 'in-cell-def' },
+        { field: '해시태그', col: 0, tag: 'span', cls: 'in-cell-tags' },
+        { field: '이미지',   col: 0, tag: 'div',  cls: 'in-inline-media' },
+        { field: '키워드',   col: 1, tag: 'span', cls: 'in-cell-kw' }
+    ];
+
     class KwimgPartialUpdate {
         /**
          * @param {Object} opts
@@ -64,31 +78,48 @@ if (!window.KwimgPartialUpdate) {
             return String(value);
         }
 
-        /** 첫 렌더 후 3개 table 의 td 들을 field 명으로 매핑해 보관 */
+        /** 셀 안에 필드별 슬롯을 만들고(없으면) field → 슬롯 요소로 매핑한다. */
         registerCells() {
             this.cellRefs = [];
-            // dv.table 호출 순서가 (1) 정의 (2) 리드문/해시태그 (3) 키워드/이미지
-            const fieldOrder = [
-                ['정의'],
-                ['리드문', '해시태그'],
-                ['키워드', '이미지']
-            ];
-            const tables = this.container.querySelectorAll('table.dataview.table-view-table, table.table-view-table');
-            tables.forEach((table, ti) => {
-                const fields = fieldOrder[ti];
-                if (!fields) return;
-                // tbody 의 첫 행만 보유 (kwimg-card 는 1행 카드)
-                const tds = table.querySelectorAll('tbody tr td');
-                tds.forEach((td, ci) => {
-                    if (fields[ci]) this.cellRefs.push({ td, field: fields[ci] });
-                });
-            });
+            const table = this.container.querySelector('table.dataview.table-view-table, table.table-view-table');
+            if (!table) return;
+            const tds = table.querySelectorAll('tbody tr td');
+            if (tds.length < 2) return;
 
-            // 현재 화면(= 첫 렌더/재진입 시점)의 값으로 캐시 초기화.
-            // 첫 편집부터 "바뀐 셀만" 갱신되도록 기준점을 잡아둔다.
+            // Dataview 가 빈 셀에 넣은 자리표시자('-' 등)를 슬롯 최초 생성 시 한 번만 치운다
+            for (const col of [0, 1]) {
+                const td = tds[col];
+                if (td && !td.querySelector('.in-cell-lead, .in-cell-def, .in-cell-tags, .in-inline-media, .in-cell-kw')) {
+                    if (typeof td.replaceChildren === 'function') td.replaceChildren();
+                    else td.innerHTML = '';
+                }
+            }
+
+            for (const slot of SLOTS) {
+                const td = tds[slot.col];
+                if (!td) continue;
+                let el = td.querySelector('.' + slot.cls);
+                if (!el) {
+                    el = document.createElement(slot.tag);
+                    el.className = slot.cls;
+                    td.appendChild(el);
+                }
+                this.cellRefs.push({ td: el, field: slot.field });
+            }
+
+            // 현재 page 값으로 캐시 초기화 (renderAll 이 실제 그리기를 담당)
             this.lastValues = {};
             for (const { field } of this.cellRefs) {
                 this.lastValues[field] = this._valueKey(this.page?.[field]);
+            }
+        }
+
+        /** 모든 슬롯을 현재 값으로 그린다 (첫 렌더용). */
+        async renderAll() {
+            for (const { td, field } of this.cellRefs) {
+                const value = this.page?.[field];
+                await this._renderCell(value, td, this.targetPath);
+                this.lastValues[field] = this._valueKey(value);
             }
         }
 
@@ -210,6 +241,16 @@ if (!window.KwimgPartialUpdate) {
         }
 
         async _renderCell(value, td, sourcePath) {
+            // 값이 없는 필드는 슬롯을 비우고 숨긴다 — 빈 요소의 margin 이 남지 않게
+            const isEmpty = value == null || value === ''
+                || (Array.isArray(value) && value.length === 0);
+            td.classList?.toggle('in-slot-empty', isEmpty);
+            if (isEmpty) {
+                if (typeof td.replaceChildren === 'function') td.replaceChildren();
+                else td.innerHTML = '';
+                return;
+            }
+
             // double-buffer: 화면 밖 임시 노드(buf)에 먼저 다 그린 뒤 한 번에 스왑.
             // td.empty() 로 비우지 않으므로 "높이 0" 중간 프레임이 없어 스크롤이 안 튄다.
             const buf = document.createElement('div');
