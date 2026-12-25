@@ -1,0 +1,9 @@
+{
+  "id": "tts-playlist-sync",
+  "name": "TTS Playlist Sync",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "정보 관리 기술사 노트가 바뀌면 TTS 재생목록을 서버에 자동 게시 (iOS 위젯 앱용). TTS 노트 탭이 없어도 동작.",
+  "author": "turtlesoup0",
+  "isDesktopOnly": true
+}
