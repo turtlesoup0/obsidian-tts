@@ -3,8 +3,13 @@
 // 의존성: tts-core, tts-text
 // ============================================
 
-// 가드 패턴: 중복 로드 방지
-if (!window.offlineCacheManager) {
+// 모듈 버전 — 변경 시 module guard bypass + 새 코드로 교체
+// (regenerateCache/synthesize timeout 등 변경 시 숫자 bump)
+const TTS_CACHE_MODULE_VERSION = '2026-05-04-v3-180s-timeout';
+
+// 가드 패턴: 중복 로드 방지 + 버전 미스매치 시 강제 재로드
+if (!window.offlineCacheManager || window._ttsCacheModuleVersion !== TTS_CACHE_MODULE_VERSION) {
+    window._ttsCacheModuleVersion = TTS_CACHE_MODULE_VERSION;
 
     // ============================================
     // Offline Cache Manager (IndexedDB)
@@ -231,17 +236,24 @@ if (!window.serverCacheManager) {
         stats: null,
 
         // 노트 내용을 TTS용 텍스트로 변환
+        //
+        // BUG-11 (2026-07-31): 이중 클린 파이프라인 제거.
+        // 이전엔 정의/키워드를 각각 cleanTextForTTS 로 정제한 뒤, 합친 전체 문자열에
+        // 한 번 더 적용했다. 이미 치환된 발음 결과가 파이프라인을 재통과하면서
+        // 마크다운 제거/pause 삽입/특수문자 정규화가 중복 수행됐다.
+        // 이제 조립은 raw 로 하고, 정제는 마지막에 딱 1회.
+        //
+        // ⚠️ 캐시 영향: 산출 텍스트가 달라지므로 generateCacheKey 의 contentHash 가
+        //    변한다 = 기존 캐시 전부 미스. tts-bulk 로 일괄 재생성 필요.
         getNoteContent(page) {
             let textToSpeak = `주제: ${page.file.name}. `;
 
             if (page.정의) {
-                const cleanDef = window.cleanTextForTTS(page.정의);
-                textToSpeak += `정의: ${cleanDef}. `;
+                textToSpeak += `정의: ${page.정의}. `;
             }
 
             if (page.키워드) {
-                let cleanKw = window.cleanTextForTTS(page.키워드);
-                textToSpeak += `키워드: ${cleanKw}`;
+                textToSpeak += `키워드: ${page.키워드}`;
             }
 
             return window.cleanTextForTTS(textToSpeak);
@@ -271,6 +283,13 @@ if (!window.serverCacheManager) {
         },
 
         async generateCacheKey(notePath, content) {
+            // BUG-13 (2026-07-31): 발음 프로파일 버전은 백엔드에서 비동기 로드된다.
+            // 확정 전에 키를 만들면 폴백 버전('ko-v1.2')으로 생성되고, 동기화 이후
+            // 같은 노트가 다른 키를 갖게 돼 중복 캐시/미스가 발생했다.
+            // → 확정될 때까지 대기 (tts-config 의 fetch 자체가 타임아웃을 갖고 있어 무한 대기 없음).
+            if (!window.PRONUNCIATION_PROFILE_VERSION && window._ttsProfileVersionReady) {
+                try { await window._ttsProfileVersionReady; } catch (_) { /* 폴백 버전으로 진행 */ }
+            }
             const version = window.PRONUNCIATION_PROFILE_VERSION || 'ko-v1.2';
 
             const noteHash = await this.hashContent(notePath);
@@ -295,7 +314,7 @@ if (!window.serverCacheManager) {
             if (cacheClearTime) {
                 const clearTime = parseInt(cacheClearTime, 10);
                 const now = Date.now();
-                const SKIP_DURATION_MS = 60000; // 캐시 삭제 후 60초 동안 서버 캐시 조회 스킵
+                const SKIP_DURATION_MS = window.TTS_CONSTANTS?.INTERVALS?.SERVER_CACHE_SKIP_MS ?? 60000;  // 캐시 삭제 후 서버 캐시 조회 스킵 구간
 
                 if (now - clearTime < SKIP_DURATION_MS) {
                     const remainingSeconds = Math.ceil((SKIP_DURATION_MS - (now - clearTime)) / 1000);
@@ -317,7 +336,7 @@ if (!window.serverCacheManager) {
                     headers: {
                         'Accept': 'audio/mpeg'
                     }
-                }, 15000);
+                }, window.TTS_CONSTANTS?.TIMEOUTS?.CACHE_FETCH_MS ?? 15000);
 
                 if (response.status === 404) {
                     window.ttsLog?.(`⚠️ Server cache MISS: ${cacheKey}`);
@@ -372,7 +391,7 @@ if (!window.serverCacheManager) {
                         'Content-Type': 'audio/mpeg'
                     },
                     body: audioBlob
-                }, 15000);
+                }, window.TTS_CONSTANTS?.TIMEOUTS?.CACHE_FETCH_MS ?? 15000);
 
                 if (!response.ok) {
                     console.error(`❌ Cache save failed: ${response.status}`);
@@ -469,6 +488,9 @@ if (!window.serverCacheManager) {
                 window.ttsLog?.(`🎙️ TTS 생성 중...`);
 
                 // Use existing TTS generation function
+                // 2026-05-04: useCache=false 추가 — tts-proxy internal 캐시 우회 강제.
+                // 백엔드 변경 (예: edge-tts → CosyVoice) 후 재생성 시 tts-proxy 가 옛날 캐시
+                // (text+voice+rate 해시 매칭) 를 HIT 반환하던 회귀 수정.
                 const response = await window.fetchWithTimeout(apiEndpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -476,9 +498,10 @@ if (!window.serverCacheManager) {
                         text: content,
                         voice: voiceName || window.ttsConfig?.defaultVoice || 'ko-KR-SunHiNeural',
                         rate: window.ttsConfig?.defaultRate || 1.0,
-                        pitch: '+0Hz'
+                        pitch: '+0Hz',
+                        useCache: false
                     })
-                }, 30000);
+                }, 180000);
 
                 if (!response.ok) {
                     throw new Error(`TTS 생성 실패: HTTP ${response.status}`);

@@ -1,0 +1,10 @@
+*.xcodeproj/
+App/Info.plist
+Widget/Info.plist
+App/*.entitlements
+Widget/*.entitlements
+build/
+DerivedData/
+autorenew/last-install
+autorenew/renew.log
+.team-id

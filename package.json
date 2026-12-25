@@ -5,10 +5,19 @@
   "main": "src/functions/*.js",
   "scripts": {
     "start": "func start",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "jest",
     "audit": "npm audit --audit-level=moderate",
     "audit:fix": "npm audit fix",
     "security:check": "npm audit && echo '\n✅ Security audit passed'"
+  },
+  "jest": {
+    "testEnvironment": "jsdom",
+    "testMatch": [
+      "<rootDir>/views/**/__tests__/**/*.test.js"
+    ],
+    "modulePathIgnorePatterns": [
+      "<rootDir>/.claude/worktrees/"
+    ]
   },
   "keywords": [
     "azure",
@@ -25,5 +34,9 @@
     "@azure/storage-blob": "^12.30.0",
     "axios": "^1.13.2",
     "microsoft-cognitiveservices-speech-sdk": "^1.34.0"
+  },
+  "devDependencies": {
+    "jest": "^30.4.2",
+    "jest-environment-jsdom": "^30.4.1"
   }
 }

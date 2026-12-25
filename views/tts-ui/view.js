@@ -5,6 +5,20 @@
 // input: { pages, dv } - dv.pages() 결과 및 dv 객체
 // ============================================
 
+// SPEC-COLDSTART-FIX (2026-05-08): tts-engine 의 비동기 IIFE 가 dv.view 의 동기
+// 평가가 끝난 후에도 진행 중인 시점에 진입 가능 → ready Promise 로 대기.
+// 첫 콜드 스타트에서 ttsPlayer.state 가 아직 undefined 라 UI 가 빈 채로 끝나는
+// race condition 방지. ready 가 이미 resolved 면 await 즉시 통과.
+if (window._ttsPlayerReady && typeof window._ttsPlayerReady.then === 'function') {
+    try {
+        // 5초 타임아웃 — IIFE 가 비정상으로 영원히 안 끝나는 상황 대비
+        await Promise.race([
+            window._ttsPlayerReady,
+            new Promise(r => setTimeout(r, 5000))
+        ]);
+    } catch (_) { /* await 실패해도 아래 reader 검사로 폴백 */ }
+}
+
 const reader = window.ttsPlayer?.state;
 if (!reader) {
     window.ttsLog?.('⚠️ ttsPlayer.state 미초기화 - tts-ui 로드 지연');
@@ -20,20 +34,18 @@ if (input?.CONFIG) {
     window._ttsConfig = input.CONFIG;
 }
 
-// 모듈 로드 (app.vault.read 사용 - Obsidian app:// 프로토콜에서 <script src> 불가)
-const _loadVaultModule = async (path) => {
-    try {
-        const file = app.vault.getAbstractFileByPath(path);
-        if (file) {
-            const content = await app.vault.read(file);
-            new Function(content)();
-        } else {
-            console.warn(`⚠️ [tts-ui] 모듈 파일 없음: ${path}`);
+// 모듈 로드 (SMELL-01: tts-core 의 단일 로더 사용, 미로드 시 인라인 폴백)
+const _loadVaultModule = window.TTS?.loadVaultModule
+    ? (path) => window.TTS.loadVaultModule(path, 'tts-ui')
+    : async (path) => {
+        try {
+            const file = app.vault.getAbstractFileByPath(path);
+            if (file) new Function(await app.vault.read(file))();
+            else console.warn(`⚠️ [tts-ui] 모듈 파일 없음: ${path}`);
+        } catch(e) {
+            console.warn(`⚠️ [tts-ui] 모듈 로드 실패 (무시): ${path}`, e.message);
         }
-    } catch(e) {
-        console.warn(`⚠️ [tts-ui] 모듈 로드 실패 (무시): ${path}`, e.message);
-    }
-};
+    };
 await _loadVaultModule('3_Resource/obsidian/views/tts-ui/modules/tts-styles.js');
 await _loadVaultModule('3_Resource/obsidian/views/tts-ui/modules/tts-usage.js');
 await _loadVaultModule('3_Resource/obsidian/views/tts-ui/modules/tts-bulk.js');
@@ -53,6 +65,10 @@ const pages = input?.pages || window.ttsPlayer.state?.pages || [];
 // 이전 .tts-container 가 잔존하면 중복 ID(tts-toggle-play-pause-btn, last-played-info, note-row-N)
 // 발생 → document.getElementById 가 stale 요소 반환 → 신규 UI 가 작동 안 함
 dv.container.querySelectorAll('.tts-container').forEach(el => el.remove());
+
+// SPEC-CATEGORY-FILTER-001: 위젯은 TTS 노트 본문이 *직접* 생성 (race / 빈 결과 회귀 차단)
+// tts-ui 는 위젯 생성에 관여하지 않음.
+
 const mainContainer = dv.container.createEl('div', { cls: 'tts-container' });
 
 // ============================================
@@ -82,11 +98,9 @@ const modeBadgeText = {
     'hybrid': '하이브리드'
 }[window.ttsOperationMode] || '하이브리드';
 
-headerRow.createEl('span', {
-    text: modeBadgeText,
-    cls: 'tts-badge',
-    attr: { style: `background: ${modeBadgeColor};  color: white;` }
-});
+const modeBadge = headerRow.createEl('span', { cls: 'tts-badge' });
+modeBadge.createEl('span', { cls: 'tts-dot', attr: { style: `background: ${modeBadgeColor};` } });
+modeBadge.createEl('span', { text: modeBadgeText });
 
 // 현재 재생 정보 + 동기화 상태
 const nowPlayingBox = playerPanel.createEl('div', { cls: 'tts-glass-box' });
@@ -95,12 +109,15 @@ nowPlayingBox.style.cssText = 'margin-bottom: var(--tts-space-md); line-height: 
 window._ttsLastPlayedDiv = nowPlayingBox;
 
 // 재생 상태에 따라 초기 표시 결정
+// BUG-01: _ttsGetActiveAudio / _ttsEscapeHtml 은 tts-core 에서 정의됨.
+// 이전엔 정의가 없어 _activeAudio 가 항상 undefined → "재생 중" 초기 표시 불가 + 파일명 미이스케이프.
+const _escapeHtml = window._ttsEscapeHtml || (v => String(v ?? ''));
 const _activeAudio = window._ttsGetActiveAudio?.();
-const _isCurrentlyPlaying = _activeAudio && !_activeAudio.paused && reader.isPlaying;
+const _isCurrentlyPlaying = !!(_activeAudio && !_activeAudio.paused && reader.isPlaying);
 
 if (_isCurrentlyPlaying && reader.currentIndex >= 0 && reader.pages[reader.currentIndex]) {
     const currentNote = reader.pages[reader.currentIndex];
-    nowPlayingBox.innerHTML = `▶️ 재생 중: <strong>[${reader.currentIndex + 1}/${reader.pages.length}]</strong> ${window._ttsEscapeHtml?.(currentNote.file.name) || currentNote.file.name}`;
+    nowPlayingBox.innerHTML = `▶️ 재생 중: <strong>[${reader.currentIndex + 1}/${reader.pages.length}]</strong> ${_escapeHtml(currentNote.file.name)}`;
 } else if (reader.lastPlayedIndex >= 0 && reader.pages[reader.lastPlayedIndex]) {
     const lastNote = reader.pages[reader.lastPlayedIndex];
     const lastTimestamp = localStorage.getItem('ttsPlayer_lastPlayedTimestamp');
@@ -108,7 +125,7 @@ if (_isCurrentlyPlaying && reader.currentIndex >= 0 && reader.pages[reader.curre
 
     nowPlayingBox.innerHTML = `
         <div style="display: flex; align-items: center; gap: var(--tts-space-sm); margin-bottom: var(--tts-space-xs);">
-            <strong>마지막 재생:</strong> [${reader.lastPlayedIndex + 1}/${reader.pages.length}] ${window._ttsEscapeHtml?.(lastNote.file.name) || lastNote.file.name}
+            <strong>마지막 재생:</strong> [${reader.lastPlayedIndex + 1}/${reader.pages.length}] ${_escapeHtml(lastNote.file.name)}
         </div>
         ${lastTime ? `<small style="opacity: 0.8;">${lastTime}</small>` : ''}
     `;
@@ -116,14 +133,54 @@ if (_isCurrentlyPlaying && reader.currentIndex >= 0 && reader.pages[reader.curre
     nowPlayingBox.innerHTML = `<div style="display: flex; align-items: center; gap: var(--tts-space-sm);"><strong>준비 완료</strong> - 재생 버튼을 클릭하세요</div>`;
 }
 
+// ── 재생 진행 바 ──
+// 2026-08-20: 이전에는 "[42/318]" 텍스트만 있어서 *현재 노트 안에서* 어디쯤인지
+// 알 수 없었다. 오디오 엘리먼트는 엔진이 cloneNode 로 갈아끼우므로 참조를 붙들지
+// 않고 매 tick 마다 _ttsGetActiveAudio() 로 다시 집어온다.
+const progressWrap = playerPanel.createEl('div', {
+    attr: { style: 'margin-bottom: var(--tts-space-md);' }
+});
+progressWrap.innerHTML = `
+    <div class="tts-progress"><span id="tts-progress-fill"></span></div>
+    <div class="tts-progress-times">
+        <span id="tts-time-cur">0:00</span><span id="tts-time-total">0:00</span>
+    </div>
+`;
+
+const _fmtTime = (sec) => {
+    if (!isFinite(sec) || sec < 0) return '0:00';
+    const m = Math.floor(sec / 60);
+    const r = Math.floor(sec % 60);
+    return `${m}:${String(r).padStart(2, '0')}`;
+};
+
+// 노트를 다시 열면 view.js 가 재실행되므로 이전 타이머를 먼저 해제한다.
+// 엘리먼트가 DOM 에서 떨어지면 스스로 멈추므로 별도 teardown 훅이 필요 없다.
+if (window._ttsProgressTimer) clearInterval(window._ttsProgressTimer);
+window._ttsProgressTimer = setInterval(() => {
+    const fill = document.getElementById('tts-progress-fill');
+    if (!fill || !fill.isConnected) {
+        clearInterval(window._ttsProgressTimer);
+        window._ttsProgressTimer = null;
+        return;
+    }
+    const audio = window._ttsGetActiveAudio?.();
+    const cur = audio?.currentTime ?? 0;
+    const dur = audio?.duration;
+    const pct = (isFinite(dur) && dur > 0) ? Math.min(100, (cur / dur) * 100) : 0;
+    fill.style.width = pct + '%';
+    const curEl = document.getElementById('tts-time-cur');
+    const totEl = document.getElementById('tts-time-total');
+    if (curEl) curEl.textContent = _fmtTime(cur);
+    if (totEl) totEl.textContent = isFinite(dur) ? _fmtTime(dur) : '0:00';
+}, 500);
+
 // 동기화 상태
 const syncStatusDiv = playerPanel.createEl('div', {
-    attr: {
-        id: 'sync-status-info',
-        style: 'margin-bottom: var(--tts-space-md); padding: var(--tts-space-sm) var(--tts-space-md); background: rgba(33,150,243,0.2); border-radius: var(--tts-radius-sm); color: var(--tts-text); font-size: var(--tts-font-sm); display: flex; align-items: center; gap: var(--tts-space-sm);'
-    }
+    cls: 'tts-status-row',
+    attr: { id: 'sync-status-info' }
 });
-syncStatusDiv.innerHTML = `<span id="sync-status-text">서버 동기화 준비 완료</span>`;
+syncStatusDiv.innerHTML = `<span class="tts-dot tts-dot-ok"></span><span id="sync-status-text">서버 동기화 준비 완료</span>`;
 
 // 재생 컨트롤 버튼들
 const controlsRow = playerPanel.createEl('div', { cls: 'tts-player-controls' });
@@ -136,7 +193,7 @@ const toggleBtn = controlsRow.createEl('button', {
     cls: 'tts-btn tts-btn-primary tts-play-main'
 });
 toggleBtn.id = 'tts-toggle-play-pause-btn';
-if (_isCurrentlyPlaying) toggleBtn.style.background = '#FF9800';
+if (_isCurrentlyPlaying) toggleBtn.style.background = 'var(--tts-warning, #FF9800)';
 toggleBtn.onclick = window.ttsPlayer.togglePlayPause;
 window._ttsToggleBtn = toggleBtn;
 
@@ -209,31 +266,33 @@ domainSelect.onchange = function() {
 // 속도 컨트롤
 const rateRow = playerPanel.createEl('div', { cls: 'tts-rate-controls' });
 
-rateRow.createEl('span', { text: '속도:', cls: 'tts-rate-label' });
-rateRow.createEl('span', { text: '1.0x', cls: 'tts-rate-value', attr: { id: 'rate-display' } });
+rateRow.createEl('span', { text: '속도', cls: 'tts-rate-label' });
 
-const createRateBtn = (text, color, onClick) => {
-    const btn = rateRow.createEl('button', { text, cls: 'tts-btn tts-rate-btn' });
-    btn.style.background = color;
+// 2026-08-20: 색만 다른 3버튼 나열 → 스텝퍼(− 값 +). 현재 속도가 조작부 한가운데
+// 오므로 "지금 몇 배속인지" 를 읽고 바로 조절하는 동선이 한 곳에서 끝난다.
+const createRateBtn = (text, onClick, extraCls = '') => {
+    const btn = rateRow.createEl('button', { text, cls: `tts-btn tts-rate-btn ${extraCls}`.trim() });
     btn.onclick = onClick;
     return btn;
 };
 
-createRateBtn('느리게', 'var(--tts-success)', () => {
+createRateBtn('\u2212', () => {
     const currentRate = window.ttsPlayer.state?.playbackRate || 1.0;
     const newRate = Math.max(0.5, parseFloat(currentRate) - 0.1);
     window.ttsPlayer.setRate(newRate.toFixed(1));
 });
 
-createRateBtn('정속', 'var(--tts-info)', () => {
-    window.ttsPlayer.setRate('1.0');
-});
+rateRow.createEl('span', { text: '1.0x', cls: 'tts-rate-value', attr: { id: 'rate-display' } });
 
-createRateBtn('빠르게', 'var(--tts-warning)', () => {
+createRateBtn('+', () => {
     const currentRate = window.ttsPlayer.state?.playbackRate || 1.0;
     const newRate = Math.min(2.0, parseFloat(currentRate) + 0.1);
     window.ttsPlayer.setRate(newRate.toFixed(1));
 });
+
+createRateBtn('정속', () => {
+    window.ttsPlayer.setRate('1.0');
+}, 'tts-btn-quiet');
 
 // TTS 재생성 버튼 (현재 노트)
 const regenRow = playerPanel.createEl('div', { attr: { style: 'margin-top: var(--tts-space-sm);' } });
@@ -289,19 +348,24 @@ cacheDetails.createEl('summary', { text: '캐시 관리' });
 const cacheContent = cacheDetails.createEl('div', { cls: 'tts-collapsible-content' });
 
 const statsDiv = cacheContent.createEl('div', {
-    attr: {
-        id: 'cache-stats-content',
-        cls: 'tts-glass-box',
-        style: 'margin-bottom: var(--tts-space-md);'
-    }
+    cls: 'tts-stat-grid',
+    attr: { id: 'cache-stats-content', style: 'margin-bottom: var(--tts-space-md);' }
 });
 
+// id 4종(cached-count / hit-count / miss-count / hit-rate)은 tts-usage.js 가
+// 갱신하므로 이름을 그대로 유지한다. 배치만 타일 3장으로 바꿨다.
 statsDiv.innerHTML = `
-    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: var(--tts-space-xs); font-size: var(--tts-font-md);">
-        <div>총 요청: <strong id="cached-count">0</strong></div>
-        <div>캐시 히트: <strong id="hit-count">0</strong></div>
-        <div>캐시 미스: <strong id="miss-count">0</strong></div>
-        <div>히트율: <strong id="hit-rate">0%</strong></div>
+    <div class="tts-stat">
+        <div class="tts-stat-label">히트율</div>
+        <div class="tts-stat-value" id="hit-rate">0%</div>
+    </div>
+    <div class="tts-stat">
+        <div class="tts-stat-label">총 요청</div>
+        <div class="tts-stat-value" id="cached-count">0</div>
+    </div>
+    <div class="tts-stat">
+        <div class="tts-stat-label">히트 / 미스</div>
+        <div class="tts-stat-value"><span id="hit-count">0</span><small> / </small><span id="miss-count">0</span></div>
     </div>
 `;
 
@@ -442,10 +506,12 @@ pages.forEach((p, idx) => {
     const cacheStatusCell = row.createEl('td', {
         attr: { style: 'text-align: center;' }
     });
+    // BUG-07 (2026-07-31): text 가 attr 안에 있어 HTML 속성으로만 들어가고
+    // textContent 는 설정되지 않아 캐시 컬럼이 계속 빈 칸이었음 → 최상위 옵션으로 이동
     cacheStatusCell.createEl('span', {
+        text: '...',
         attr: {
             id: `cache-status-${idx}`,
-            text: '...',
             style: 'font-size: var(--tts-font-lg); cursor: help;',
             title: '캐시 상태 확인 중...'
         }
@@ -549,12 +615,10 @@ pages.forEach((p, idx) => {
 
 // ============================================
 // 초기 로딩
+// 2026-05-04: updateAllCacheStatus() 호출 제거 — 859개 노트 진입 시 IndexedDB+HTTP
+// 일괄 조회로 노트 로딩 매우 느림. 캐시 상태 표시기 ('...' 그대로) 보다 진입 속도 우선.
+// 캐시 상태는 단건 작업 (재생성/삭제) 후 updateCacheStatusForNote 로 개별 갱신.
 // ============================================
-if (window.updateAllCacheStatus) {
-    setTimeout(() => {
-        window.updateAllCacheStatus();
-    }, 500);
-}
 
 setTimeout(() => {
     if (window.serverCacheManager && window.serverCacheManager.stats) {
@@ -578,7 +642,7 @@ setTimeout(() => {
     if ((wasPlaying || r.isPlaying) && idx >= 0) {
         const row = document.getElementById(`note-row-${idx}`);
         if (row) {
-            row.style.background = 'linear-gradient(90deg, rgba(76,175,80,0.2), rgba(76,175,80,0.1))';
+            row.style.background = 'var(--tts-tint, rgba(128,128,128,.16))';
             row.style.fontWeight = 'bold';
         }
     }
@@ -588,7 +652,7 @@ setTimeout(() => {
     if (toggleBtn) {
         if (wasPlaying) {
             toggleBtn.textContent = '⏸️ 일시정지';
-            toggleBtn.style.background = '#FF9800';
+            toggleBtn.style.background = 'var(--tts-warning, #FF9800)';
         } else if (r.isPaused && r.isPlaying) {
             toggleBtn.textContent = '▶️ 재생';
             toggleBtn.style.background = '';

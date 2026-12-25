@@ -1,0 +1,66 @@
+# XcodeGen 프로젝트 정의 — `xcodegen generate` 로 TTSPlayer.xcodeproj 생성
+# 서명: .team-id 파일에 팀 ID 를 넣거나(build-app.sh --install 이 읽음), 생성 후 Xcode 에서 두 타깃의 Team 을 선택.
+# 번들 ID / App Group 을 바꾸면 Shared/Models.swift 의 AppConfig.appGroup 도 같이 바꿀 것.
+name: TTSPlayer
+options:
+  bundleIdPrefix: com.turtlesoup0
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""   # 팀 ID 는 .team-id 파일(git 제외)이나 TEAM_ID 환경변수로 준다
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  TTSPlayer:
+    type: application
+    platform: iOS
+    scheme: {}
+    sources:
+      - App
+      - Shared
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 출제예상 TTS
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Tailscale IP(http://100.x) 는 ATS 예외 도메인으로 지정할 수 없어 전체 허용이 필요
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    entitlements:
+      path: App/TTSPlayer.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.turtlesoup0.ttsplayer
+    dependencies:
+      - target: TTSWidgetExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.turtlesoup0.ttsplayer
+  TTSWidgetExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widget
+      - Shared
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: 출제예상 TTS
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Widget/TTSWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.turtlesoup0.ttsplayer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.turtlesoup0.ttsplayer.widget
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WIDGET_EXTENSION"

@@ -20,35 +20,22 @@ function initializePlaybackPositionManager() {
 
     // ============================================
     // 동적 엔드포인트 계산 (Edge-First 아키텍처)
+    // BUG-09 (2026-07-31): Edge URL 은 common/constants.js SSOT 만 참조.
+    // BUG-06 (2026-07-31): Azure fallback 경로 제거.
+    //   Azure 의존성은 2026-04-24 에 제거됐고 도메인도 만료 상태다. 그런데도
+    //   fallback 게터가 남아 있어 Edge 실패 시마다 무의미한 2차 요청 + 10초 대기가
+    //   추가됐다 (base 가 '' 면 '/api/playback-position' 상대경로 fetch).
     // ============================================
-    // Azure 의존성 제거 (2026-04-24) — Cloudflare Tunnel(tts.tech-insight.org)로 이전
-    const FALLBACK_AZURE_URL = '';
-    const FALLBACK_LOCAL_URL = window.TTS_CONSTANTS?.EDGE_SERVER_URL || 'https://tts.tech-insight.org';
-
-    // Primary: 항상 Edge 서버 직접 반환 (ConfigResolver 우회)
-    // 근본 수정: ConfigResolver의 hybrid 모드에서 SSE 비활성 시 Azure로 라우팅되는 버그 방지
-    // position PUT은 반드시 Edge로 가야 SSE broadcast가 작동함
     const getPlaybackPositionEndpoint = function() {
-        const edgeUrl = window.ttsEndpointConfig?.edgeServerUrl
-            || window.ObsidianTTSConfig?.edgeServerUrl
-            || FALLBACK_LOCAL_URL;
-        return edgeUrl.replace(/\/$/, '') + '/api/playback-position';
+        return window.TTS_CONSTANTS?.edgeUrl?.('playbackPosition')
+            || 'http://100.107.208.106:5051/api/playback-position';
     };
 
-    // Fallback: Azure (Edge 서버 장애 시에만 사용)
-    const getFallbackEndpoint = function() {
-        const azureUrl = window.ttsEndpointConfig?.azureFunctionUrl
-            || window.ObsidianTTSConfig?.azureFunctionUrl
-            || FALLBACK_AZURE_URL;
-        return azureUrl.replace(/\/$/, '') + '/api/playback-position';
-    };
-
-    const PLAYBACK_POSITION_API = getPlaybackPositionEndpoint();
+    const POSITION_TIMEOUT_MS = window.TTS_CONSTANTS?.TIMEOUTS?.POSITION_MS ?? 5000;
 
     window.playbackPositionManager = {
-        apiEndpoint: PLAYBACK_POSITION_API,
+        apiEndpoint: getPlaybackPositionEndpoint(),
         apiEndpointGetter: getPlaybackPositionEndpoint,
-        fallbackEndpointGetter: getFallbackEndpoint,
         deviceId: null,
 
         init() {
@@ -87,13 +74,12 @@ function initializePlaybackPositionManager() {
                 if (data.noteTitle) localStorage.setItem('ttsPlayer_lastPlayedTitle', data.noteTitle);
             };
 
-            // Edge-First: Edge 서버 우선, 실패 시 Azure fallback
+            // Edge-First: Edge 서버 단일 경로 (Azure fallback 제거 — BUG-06)
             try {
-                const primaryEndpoint = this.apiEndpointGetter();
-                const response = await window.fetchWithTimeout(primaryEndpoint, {
+                const response = await window.fetchWithTimeout(this.apiEndpointGetter(), {
                     method: 'GET',
                     headers: { 'Content-Type': 'application/json' }
-                }, 5000);
+                }, POSITION_TIMEOUT_MS);
 
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
@@ -101,26 +87,9 @@ function initializePlaybackPositionManager() {
                 _saveToLocal(data);
                 window.ttsLog?.('✅ Edge 서버 위치 조회:', data);
                 return data;
-            } catch (primaryError) {
-                window.ttsLog?.(`⚠️ Edge 서버 실패 (${primaryError.message}), Azure fallback 시도...`);
-
-                try {
-                    const fallbackEndpoint = this.fallbackEndpointGetter();
-                    const response = await window.fetchWithTimeout(fallbackEndpoint, {
-                        method: 'GET',
-                        headers: { 'Content-Type': 'application/json' }
-                    }, 10000);
-
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-                    const data = await response.json();
-                    _saveToLocal(data);
-                    window.ttsLog?.('☁️ Azure fallback 위치 조회:', data);
-                    return data;
-                } catch (fallbackError) {
-                    console.error('❌ Edge + Azure 모두 실패:', fallbackError.message);
-                    return { lastPlayedIndex: -1, timestamp: 0 };
-                }
+            } catch (error) {
+                console.warn('⚠️ Edge 서버 위치 조회 실패:', error.message);
+                return { lastPlayedIndex: -1, timestamp: 0 };
             }
         },
 
@@ -129,43 +98,25 @@ function initializePlaybackPositionManager() {
                 lastPlayedIndex, notePath, noteTitle, deviceId: this.deviceId
             });
 
-            // Edge-First: Edge 서버 우선 저장, 실패 시 Azure fallback
+            // Edge-First: Edge 서버 단일 경로 (Azure fallback 제거 — BUG-06)
+            // position PUT 은 반드시 Edge 로 가야 SSE broadcast 가 작동한다.
             try {
-                const primaryEndpoint = this.apiEndpointGetter();
-                window.ttsLog?.(`📤 [savePosition] PUT → ${primaryEndpoint} (index=${lastPlayedIndex}, note="${noteTitle}")`);
-                const response = await window.fetchWithTimeout(primaryEndpoint, {
+                const endpoint = this.apiEndpointGetter();
+                window.ttsLog?.(`📤 [savePosition] PUT → ${endpoint} (index=${lastPlayedIndex}, note="${noteTitle}")`);
+                const response = await window.fetchWithTimeout(endpoint, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
                     body: payload
-                }, 5000);
+                }, POSITION_TIMEOUT_MS);
 
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
                 await response.json();
                 window.ttsLog?.(`✅ Edge 서버 위치 저장: index=${lastPlayedIndex}, note="${noteTitle}"`);
                 return true;
-            } catch (primaryError) {
-                window.ttsLog?.(`⚠️ Edge 서버 저장 실패 (${primaryError.message}), Azure fallback 시도...`);
-                console.error('❌ [savePosition] Edge PUT 실패 상세:', primaryError);
-
-                try {
-                    const fallbackEndpoint = this.fallbackEndpointGetter();
-                    window.ttsLog?.(`📤 [savePosition] Fallback PUT → ${fallbackEndpoint}`);
-                    const response = await window.fetchWithTimeout(fallbackEndpoint, {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: payload
-                    }, 10000);
-
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-                    await response.json();
-                    window.ttsLog?.(`☁️ Azure fallback 위치 저장: index=${lastPlayedIndex}, note="${noteTitle}"`);
-                    return true;
-                } catch (fallbackError) {
-                    console.error('❌ Edge + Azure 모두 저장 실패:', fallbackError.message);
-                    return false;
-                }
+            } catch (error) {
+                console.warn('⚠️ [savePosition] Edge PUT 실패:', error.message);
+                return false;
             }
         },
 
@@ -243,37 +194,36 @@ function initializePlaybackPositionManager() {
 
             if (!syncStatusDiv || !syncStatusText) return;
 
+            // 2026-08-20: 상태마다 줄 전체 배경색을 갈아끼우던 방식을 점 하나로 바꿨다.
+            // 반투명 색 블록은 테마에 따라 대비가 무너졌고, 다섯 상태가 전부 같은 크기의
+            // 색면이라 무엇이 문제 상황인지 구분되지 않았다.
             const statusConfig = {
                 syncing: {
-                    icon: '🔄',
-                    text: '서버 동기화 중...',
-                    color: 'rgba(255,193,7,0.3)'
+                    dot: 'tts-dot-busy',
+                    text: '서버 동기화 중...'
                 },
                 server: {
-                    icon: '☁️',
-                    text: `서버에서 동기화됨 (${serverData?.deviceId || '알 수 없음'}에서 업데이트)`,
-                    color: 'rgba(76,175,80,0.3)'
+                    dot: 'tts-dot-ok',
+                    text: `서버에서 동기화됨 (${serverData?.deviceId || '알 수 없음'}에서 업데이트)`
                 },
                 uploaded: {
-                    icon: '✅',
-                    text: '서버에 업로드됨',
-                    color: 'rgba(76,175,80,0.3)'
+                    dot: 'tts-dot-ok',
+                    text: '서버에 업로드됨'
                 },
                 local: {
-                    icon: '📱',
-                    text: '로컬 상태 사용',
-                    color: 'rgba(158,158,158,0.3)'
+                    dot: '',
+                    text: '로컬 상태 사용'
                 },
                 'timestamp-adjusted': {
-                    icon: '⚠️',
-                    text: '서버 시간 오차 감지 → 현재 시간으로 조정됨',
-                    color: 'rgba(255,152,0,0.3)'
+                    dot: 'tts-dot-error',
+                    text: '서버 시간 오차 감지 → 현재 시간으로 조정됨'
                 }
             };
 
             const config = statusConfig[status] || statusConfig.local;
-            syncStatusDiv.style.background = config.color;
-            syncStatusText.textContent = `${config.icon} ${config.text}`;
+            const dotEl = syncStatusDiv.querySelector('.tts-dot');
+            if (dotEl) dotEl.className = `tts-dot ${config.dot}`.trim();
+            syncStatusText.textContent = config.text;
         }
     };
 
@@ -299,5 +249,4 @@ function initializePlaybackPositionManager() {
     window.ttsLog?.('✅ [tts-position] 모듈 로드 완료');
     window.ttsLog?.('✅ Position Sync Mode:', modeConfig);
     window.ttsLog?.('✅ Playback Position Endpoint:', currentEndpoint);
-    window.ttsLog?.('✅ Position Endpoint Source:', currentEndpoint.includes('azure') ? 'Azure Function' : 'Local M4 Pro Server');
 }

@@ -48,8 +48,11 @@ if (DEV_MODE && !window.VisualDebugPanel) {
             logEntry.style.cssText = `margin: 4px 0; padding: 4px; border-radius: 4px; background: ${level === 'ERROR' ? '#f4433633' : level === 'WARN' ? '#ff980033' : '#4caf5033'};`;
             logEntry.textContent = `[${level}] ${message}`;
             const logsDiv = this.panel?.querySelector('#tts-debug-logs');
-            logsDiv?.appendChild(logEntry);
-            logsDiv?.scrollTop = logsDiv.scrollHeight;
+            if (!logsDiv) return;
+            logsDiv.appendChild(logEntry);
+            // 2026-07-31: `logsDiv?.scrollTop = ...` 은 문법 오류(옵셔널 체이닝은 대입 좌변 불가).
+            // 이 파일 전체가 파싱 실패해 모듈이 통째로 죽어 있었다.
+            logsDiv.scrollTop = logsDiv.scrollHeight;
         }
 
         cleanup() {

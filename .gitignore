@@ -67,3 +67,6 @@ obsidian-tts-config.md
 *.log
 logs/
 .vercel
+
+# deploy-server.sh 가 매번 다시 만드는 빌드 폴더
+patches/ios-widget/build/

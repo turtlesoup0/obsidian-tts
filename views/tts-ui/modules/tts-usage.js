@@ -48,12 +48,21 @@ if (!window._ttsUsageModuleLoaded) {
     window.fetchUsageFromBackend = async function() {
         const reader = window.ttsPlayer.state;
         // 로컬/하이브리드 모드에서는 사용량 조회 스킵
+        // BUG-12 (2026-07-31): features.usageTracking 이 TTS_OPERATION_MODES 에 정의되지
+        // 않아 이 조건이 항상 false 였다 → 스킵 의도가 무효화되고, azureFunctionUrl=''
+        // 기반의 상대 URL('/api/azure-usage') fetch 를 시도한 뒤 실패했다.
+        // 이제 tts-config 의 모드 정의에 usageTracking 이 포함된다.
         if (window.ttsModeConfig?.features?.usageTracking === 'local') {
             window.ttsLog(`📱 ${window.ttsModeConfig?.name || '로컬'} 모드 - Azure 사용량 조회 스킵`);
             return null;
         }
 
         const baseUrl = window.ttsEndpointConfig?.azureFunctionUrl || '';
+        // 방어: base URL 이 비어 있으면 상대경로 fetch 가 되므로 아예 시도하지 않는다
+        if (!baseUrl) {
+            window.ttsLog('⚠️ Azure Function URL 미설정 - 사용량 조회 스킵');
+            return null;
+        }
         try {
             // Azure Consumption API 우선 시도
             const azureUsageUrl = baseUrl + '/api/azure-usage';

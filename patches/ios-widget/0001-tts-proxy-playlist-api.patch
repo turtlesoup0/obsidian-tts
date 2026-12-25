@@ -1,0 +1,349 @@
+diff --git a/docker/tts-proxy/server.py b/docker/tts-proxy/server.py
+index 45759b5..9c7ccf8 100644
+--- a/docker/tts-proxy/server.py
++++ b/docker/tts-proxy/server.py
+@@ -14,6 +14,8 @@ import re
+ import json
+ import time
+ import queue
++import hashlib
++import threading
+ import random
+ import logging
+ import requests
+@@ -786,6 +788,181 @@ def save_scroll_position():
+         return jsonify({'error': str(e)}), 500
+ 
+ 
++# =============================================================================
++# 재생목록 API (iOS 위젯 앱용)
++# =============================================================================
++# Obsidian TTS 노트가 계산한 재생목록(카테고리 필터·정렬·정제 텍스트·캐시 키)을
++# 그대로 게시/조회한다. 서버가 텍스트 정제·캐시 키 로직을 재구현하면 Obsidian 과
++# 키가 어긋나 캐시를 공유하지 못하므로, 계산의 SoT 는 Obsidian 이다.
++# items 순서 = /api/playback-position 의 lastPlayedIndex 기준 인덱스.
++
++PLAYLIST_FILE = DATA_DIR / 'playlist.json'
++PLAYLIST_MAX_BYTES = int(os.environ.get('PLAYLIST_MAX_BYTES', str(32 * 1024 * 1024)))
++PLAYLIST_MAX_ITEMS = 20000
++PLAYLIST_MAX_TEXT = 50000
++PLAYLIST_MAX_FIELD = 2048
++PLAYLIST_MAX_META = 128
++
++_playlist_lock = threading.Lock()
++_playlist_state = {'loaded': False, 'etag': None, 'body': None, 'meta': None}
++
++
++def _playlist_etag(items: list, meta: dict) -> str:
++    """재생목록 내용 기준 ETag (updatedAt/deviceId 제외 → 같은 목록 재게시 시 불변)."""
++    canonical = json.dumps(
++        {'items': items, 'voice': meta.get('voice'), 'rate': meta.get('rate'),
++         'profileVersion': meta.get('profileVersion')},
++        ensure_ascii=False, sort_keys=True, separators=(',', ':'),
++    )
++    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
++
++
++def _playlist_load_locked():
++    """디스크의 playlist.json 을 메모리로 1회 로드 (_playlist_lock 보유 상태에서 호출)."""
++    if _playlist_state['loaded']:
++        return
++    _playlist_state['loaded'] = True
++    if not PLAYLIST_FILE.exists():
++        return
++    try:
++        body = PLAYLIST_FILE.read_bytes()
++        data = json.loads(body.decode('utf-8'))
++        _playlist_state['etag'] = data.get('etag')
++        _playlist_state['body'] = body
++        _playlist_state['meta'] = {k: v for k, v in data.items() if k != 'items'}
++    except Exception as e:
++        logger.error(f"playlist.json 로드 실패 (무시하고 빈 목록으로 시작): {e}")
++
++
++def _validate_playlist(body):
++    """PUT 본문 검증. (items, meta, error) 반환."""
++    if not isinstance(body, dict):
++        return None, None, 'JSON object required'
++    raw_items = body.get('items')
++    if not isinstance(raw_items, list):
++        return None, None, 'items must be an array'
++    if len(raw_items) > PLAYLIST_MAX_ITEMS:
++        return None, None, f'too many items (max {PLAYLIST_MAX_ITEMS})'
++
++    items = []
++    for i, it in enumerate(raw_items):
++        if not isinstance(it, dict):
++            return None, None, f'items[{i}] must be an object'
++        title, note_path = it.get('title'), it.get('notePath')
++        cache_key, text = it.get('cacheKey'), it.get('text')
++        if not isinstance(title, str) or not isinstance(note_path, str) or not isinstance(text, str):
++            return None, None, f'items[{i}]: title/notePath/text must be strings'
++        if len(title) > PLAYLIST_MAX_FIELD or len(note_path) > PLAYLIST_MAX_FIELD:
++            return None, None, f'items[{i}]: title/notePath too long'
++        if len(text) > PLAYLIST_MAX_TEXT:
++            return None, None, f'items[{i}]: text too long'
++        if not isinstance(cache_key, str) or not _validate_cache_key(cache_key):
++            return None, None, f'items[{i}]: invalid cacheKey'
++        items.append({'title': title, 'notePath': note_path, 'cacheKey': cache_key, 'text': text})
++
++    rate = body.get('rate')
++    if rate is not None and (isinstance(rate, bool) or not isinstance(rate, (int, float))):
++        return None, None, 'rate must be a number'
++    meta = {'rate': rate}
++    for key in ('voice', 'profileVersion', 'deviceId', 'source'):
++        val = body.get(key)
++        if val is not None and (not isinstance(val, str) or len(val) > PLAYLIST_MAX_META):
++            return None, None, f'{key} must be a short string'
++        meta[key] = val
++    return items, meta, None
++
++
++@app.route('/api/playlist', methods=['GET'])
++def get_playlist():
++    """
++    재생목록 조회
++
++    Query:
++        fields=meta → items 없이 메타(etag, count, updatedAt 등)만 반환 (위젯 갱신용 경량 조회)
++
++    Headers:
++        If-None-Match: <etag> → 변경 없으면 304
++    """
++    try:
++        with _playlist_lock:
++            _playlist_load_locked()
++            etag, body, meta = _playlist_state['etag'], _playlist_state['body'], _playlist_state['meta']
++
++        if body is None:
++            return jsonify({'error': 'Playlist not published yet'}), 404
++
++        quoted = f'"{etag}"'
++        inm = request.headers.get('If-None-Match', '')
++        if inm and (inm.strip() == quoted or inm.strip().strip('"') == etag):
++            return Response(status=304, headers={'ETag': quoted})
++
++        if request.args.get('fields') == 'meta':
++            resp = jsonify(meta)
++        else:
++            resp = Response(body, mimetype='application/json')
++        resp.headers['ETag'] = quoted
++        resp.headers['Cache-Control'] = 'no-cache'
++        return resp
++
++    except Exception as e:
++        logger.error(f"Error getting playlist: {e}")
++        return jsonify({'error': str(e)}), 500
++
++
++@app.route('/api/playlist', methods=['PUT'])
++def save_playlist():
++    """
++    재생목록 게시 (Obsidian TTS 노트 → 서버)
++
++    Request Body:
++        {
++            "items": [{"title", "notePath", "cacheKey", "text"}, ...],
++            "voice": string, "rate": number, "profileVersion": string,
++            "deviceId": string, "source": string
++        }
++
++    같은 내용이면 디스크에 쓰지 않고 changed=false 반환 (노트 열 때마다 게시해도 무해).
++    """
++    try:
++        if request.content_length is not None and request.content_length > PLAYLIST_MAX_BYTES:
++            return jsonify({'error': f'Payload too large (max {PLAYLIST_MAX_BYTES} bytes)'}), 413
++
++        body = request.get_json(silent=True)
++        items, meta, err = _validate_playlist(body)
++        if err:
++            return jsonify({'error': err}), 400
++
++        etag = _playlist_etag(items, meta)
++
++        with _playlist_lock:
++            _playlist_load_locked()
++            if _playlist_state['etag'] == etag:
++                return jsonify({'success': True, 'changed': False, 'etag': etag, 'count': len(items)})
++
++            updated_at = int(time.time() * 1000)
++            meta_out = dict(meta, etag=etag, count=len(items), updatedAt=updated_at)
++            data = dict(meta_out, items=items)
++            payload = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
++
++            # 원자적 저장: 임시 파일 → rename (쓰는 도중 GET/크래시로 깨진 JSON 방지)
++            tmp = PLAYLIST_FILE.with_name(PLAYLIST_FILE.name + '.tmp')
++            tmp.write_bytes(payload)
++            os.replace(tmp, PLAYLIST_FILE)
++
++            _playlist_state.update(etag=etag, body=payload, meta=meta_out)
++
++        logger.info(
++            f"PUT playlist: {len(items)} items, etag={etag[:12]}, "
++            f"device={meta.get('deviceId')}"
++        )
++        return jsonify({'success': True, 'changed': True, 'etag': etag,
++                        'count': len(items), 'updatedAt': updated_at})
++
++    except Exception as e:
++        logger.error(f"Error saving playlist: {e}")
++        return jsonify({'error': str(e)}), 500
++
++
+ # =============================================================================
+ # 메인 실행
+ # =============================================================================
+diff --git a/docker/tts-proxy/test_playlist.py b/docker/tts-proxy/test_playlist.py
+new file mode 100644
+index 0000000..e234073
+--- /dev/null
++++ b/docker/tts-proxy/test_playlist.py
+@@ -0,0 +1,148 @@
++"""
++/api/playlist 엔드포인트 테스트 (iOS 위젯 앱용 재생목록)
++
++실행: TTS_DATA_DIR 를 임시 경로로 두고 torch/VAD 없이 server 모듈만 로드한다.
++    pytest test_playlist.py -q
++"""
++import importlib
++import json
++import sys
++import types
++
++import pytest
++
++
++@pytest.fixture()
++def client(tmp_path, monkeypatch):
++    monkeypatch.setenv('TTS_DATA_DIR', str(tmp_path))
++    # vad_processor 는 torch/pydub 를 import 하므로 테스트에선 스텁으로 대체
++    stub = types.ModuleType('vad_processor')
++    stub.trim_silence = lambda b: b
++    stub.VAD_ENABLED = False
++    stub.is_loaded = lambda: False
++    stub.preload = lambda: None
++    monkeypatch.setitem(sys.modules, 'vad_processor', stub)
++    sys.modules.pop('server', None)
++    server = importlib.import_module('server')
++    server.app.config['TESTING'] = True
++    with server.app.test_client() as c:
++        c.server = server
++        yield c
++
++
++def _item(i, **over):
++    it = {'title': f'토픽 {i}', 'notePath': f'1_Project/정보 관리 기술사/토픽 {i}.md',
++          'cacheKey': f'abc{i:03d}-def-ghi', 'text': f'주제: 토픽 {i}. 정의: 설명 {i}.'}
++    it.update(over)
++    return it
++
++
++def _body(n=3, **over):
++    b = {'items': [_item(i) for i in range(n)], 'voice': 'ko-KR-SunHiNeural', 'rate': 1.0,
++         'profileVersion': 'ko-v1.3', 'deviceId': 'test-device', 'source': 'tts-note'}
++    b.update(over)
++    return b
++
++
++def test_get_before_publish_is_404(client):
++    assert client.get('/api/playlist').status_code == 404
++
++
++def test_put_then_get_roundtrip(client):
++    r = client.put('/api/playlist', json=_body())
++    assert r.status_code == 200
++    j = r.get_json()
++    assert j['changed'] is True and j['count'] == 3
++
++    g = client.get('/api/playlist')
++    assert g.status_code == 200
++    data = json.loads(g.data)
++    assert [it['title'] for it in data['items']] == ['토픽 0', '토픽 1', '토픽 2']
++    assert data['etag'] == j['etag']
++    assert g.headers['ETag'] == f'"{j["etag"]}"'
++
++
++def test_same_content_is_not_rewritten(client):
++    first = client.put('/api/playlist', json=_body()).get_json()
++    mtime = client.server.PLAYLIST_FILE.stat().st_mtime_ns
++    # deviceId 만 다른 재게시 → 내용 동일로 간주
++    second = client.put('/api/playlist', json=_body(deviceId='other')).get_json()
++    assert second['changed'] is False and second['etag'] == first['etag']
++    assert client.server.PLAYLIST_FILE.stat().st_mtime_ns == mtime
++
++
++def test_order_change_changes_etag(client):
++    a = client.put('/api/playlist', json=_body()).get_json()
++    b = _body()
++    b['items'].reverse()
++    r = client.put('/api/playlist', json=b).get_json()
++    assert r['changed'] is True and r['etag'] != a['etag']
++
++
++def test_if_none_match_returns_304(client):
++    etag = client.put('/api/playlist', json=_body()).get_json()['etag']
++    assert client.get('/api/playlist', headers={'If-None-Match': f'"{etag}"'}).status_code == 304
++    assert client.get('/api/playlist', headers={'If-None-Match': '"other"'}).status_code == 200
++
++
++def test_meta_only(client):
++    client.put('/api/playlist', json=_body(5))
++    j = client.get('/api/playlist?fields=meta').get_json()
++    assert j['count'] == 5 and 'items' not in j and 'etag' in j and 'updatedAt' in j
++
++
++def test_persists_across_restart(client, tmp_path, monkeypatch):
++    etag = client.put('/api/playlist', json=_body()).get_json()['etag']
++    # 모듈 재로드 = 컨테이너 재시작 시뮬레이션
++    sys.modules.pop('server', None)
++    server2 = importlib.import_module('server')
++    with server2.app.test_client() as c2:
++        data = json.loads(c2.get('/api/playlist').data)
++        assert data['etag'] == etag and len(data['items']) == 3
++
++
++def test_unknown_item_fields_are_dropped(client):
++    b = _body(1)
++    b['items'][0]['evil'] = 'x' * 10
++    client.put('/api/playlist', json=b)
++    data = json.loads(client.get('/api/playlist').data)
++    assert set(data['items'][0]) == {'title', 'notePath', 'cacheKey', 'text'}
++
++
++@pytest.mark.parametrize('bad, msg', [
++    ({'items': 'nope'}, 'items must be an array'),
++    ({'items': [ _item(0, cacheKey='../../etc/passwd') ]}, 'invalid cacheKey'),
++    ({'items': [ _item(0, title=123) ]}, 'must be strings'),
++    ({'items': [ _item(0, text='가' * 50001) ]}, 'text too long'),
++    ({'items': [], 'rate': 'fast'}, 'rate must be a number'),
++    ({'items': [], 'rate': True}, 'rate must be a number'),
++    ({'items': [], 'voice': 'v' * 200}, 'voice must be a short string'),
++])
++def test_validation_errors(client, bad, msg):
++    r = client.put('/api/playlist', json=bad)
++    assert r.status_code == 400
++    assert msg in r.get_json()['error']
++    assert not client.server.PLAYLIST_FILE.exists()
++
++
++def test_non_json_body_is_400(client):
++    r = client.put('/api/playlist', data='not json', content_type='text/plain')
++    assert r.status_code == 400
++
++
++def test_too_large_is_413(client, monkeypatch):
++    monkeypatch.setattr(client.server, 'PLAYLIST_MAX_BYTES', 100)
++    r = client.put('/api/playlist', json=_body(5))
++    assert r.status_code == 413
++
++
++def test_empty_playlist_allowed(client):
++    # 카테고리 미선택 시 Obsidian 은 빈 목록 → 게시 허용 (위젯은 "목록 없음" 표시)
++    r = client.put('/api/playlist', json=_body(0))
++    assert r.status_code == 200 and r.get_json()['count'] == 0
++
++
++def test_existing_endpoints_unaffected(client):
++    assert client.get('/health').status_code == 200
++    r = client.put('/api/playback-position', json={'lastPlayedIndex': 1, 'notePath': 'a', 'noteTitle': 'b'})
++    assert r.status_code == 200

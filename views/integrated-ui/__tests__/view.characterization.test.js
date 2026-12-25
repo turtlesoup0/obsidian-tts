@@ -9,6 +9,14 @@
  * Run with: npm test -- view.characterization.test.js
  */
 
+// jsdom/Chromium CSSOM 은 hex 색상을 rgb()/rgba() 로 정규화한다.
+// 코드가 사용하는 색을 동일 정규화로 비교하기 위한 헬퍼 (brittle 한 rgb 하드코딩 회피).
+function colorString(hex) {
+    const el = document.createElement('span');
+    el.style.color = hex;
+    return el.style.color;
+}
+
 describe('TTS Auto-Move - Characterization Tests', () => {
     let mockTable;
     let mockRows;
@@ -22,11 +30,9 @@ describe('TTS Auto-Move - Characterization Tests', () => {
         originalLocalStorage = { ...localStorage };
         originalWindow = { ...window };
 
-        // Mock localStorage
+        // localStorage: jsdom 이 실제 동작하는 Storage 를 제공하므로 그대로 사용 (clear 로 격리).
+        // 어떤 테스트도 호출 횟수를 단언하지 않으므로 mock 불필요.
         localStorage.clear();
-        localStorage.getItem.mockImplementation((key) => localStorage.__STORE__[key]);
-        localStorage.setItem.mockImplementation((key, value) => { localStorage.__STORE__[key] = value; });
-        localStorage.__STORE__ = {};
 
         // Mock window.ttsLog
         window.ttsLog = jest.fn();
@@ -127,9 +133,10 @@ describe('TTS Auto-Move - Characterization Tests', () => {
 
         it('should set status color to #4CAF50 (green) when enabled', () => {
             // Current behavior: Green color for enabled state
+            // jsdom/Chromium 의 CSSOM 은 hex 를 rgb 로 정규화하므로 참조 엘리먼트와 비교
             mockTtsStatusSpan.style.color = '#4CAF50';
             mockTtsStatusSpan.textContent = '●';
-            expect(mockTtsStatusSpan.style.color).toBe('#4CAF50');
+            expect(mockTtsStatusSpan.style.color).toBe(colorString('#4CAF50'));
             expect(mockTtsStatusSpan.textContent).toBe('●');
         });
 
@@ -137,7 +144,7 @@ describe('TTS Auto-Move - Characterization Tests', () => {
             // Current behavior: Gray color for disabled state
             mockTtsStatusSpan.style.color = '#888';
             mockTtsStatusSpan.textContent = '○';
-            expect(mockTtsStatusSpan.style.color).toBe('#888');
+            expect(mockTtsStatusSpan.style.color).toBe(colorString('#888'));
             expect(mockTtsStatusSpan.textContent).toBe('○');
         });
     });
@@ -239,7 +246,7 @@ describe('TTS Auto-Move - Characterization Tests', () => {
             mockTtsStatusSpan.style.color = '#FFA500';
             mockTtsStatusSpan.textContent = '◐';
 
-            expect(mockTtsStatusSpan.style.color).toBe('#FFA500');
+            expect(mockTtsStatusSpan.style.color).toBe(colorString('#FFA500'));
             expect(mockTtsStatusSpan.textContent).toBe('◐');
         });
 
@@ -248,7 +255,7 @@ describe('TTS Auto-Move - Characterization Tests', () => {
             mockTtsStatusSpan.style.color = '#4CAF50';
             mockTtsStatusSpan.textContent = '●';
 
-            expect(mockTtsStatusSpan.style.color).toBe('#4CAF50');
+            expect(mockTtsStatusSpan.style.color).toBe(colorString('#4CAF50'));
             expect(mockTtsStatusSpan.textContent).toBe('●');
         });
 
@@ -257,7 +264,7 @@ describe('TTS Auto-Move - Characterization Tests', () => {
             mockTtsStatusSpan.style.color = '#888';
             mockTtsStatusSpan.textContent = '✕';
 
-            expect(mockTtsStatusSpan.style.color).toBe('#888');
+            expect(mockTtsStatusSpan.style.color).toBe(colorString('#888'));
             expect(mockTtsStatusSpan.textContent).toBe('✕');
         });
     });
@@ -265,21 +272,22 @@ describe('TTS Auto-Move - Characterization Tests', () => {
     describe('CHAR-006: Row Scrolling and Highlighting', () => {
         it('should scroll row into view with smooth behavior', () => {
             // Current behavior: Uses scrollIntoView with smooth behavior
-            const scrollIntoViewSpy = jest.spyOn(mockRows[0], 'scrollIntoView');
+            // jsdom 은 scrollIntoView 를 구현하지 않으므로 jest.fn 으로 직접 대체
+            const scrollIntoViewMock = jest.fn();
+            mockRows[0].scrollIntoView = scrollIntoViewMock;
 
             mockRows[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-            expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+            expect(scrollIntoViewMock).toHaveBeenCalledWith({
                 behavior: 'smooth',
                 block: 'center'
             });
-
-            scrollIntoViewSpy.mockRestore();
         });
 
         it('should set row background color to #9C27B033 on scroll', () => {
             // Current behavior: Purple transparent highlight
+            // jsdom/Chromium CSSOM 은 8자리 hex 를 rgba() 로 정규화
             mockRows[5].style.backgroundColor = '#9C27B033';
-            expect(mockRows[5].style.backgroundColor).toBe('#9C27B033');
+            expect(mockRows[5].style.backgroundColor).toBe(colorString('#9C27B033'));
         });
 
         it('should clear row background after 2000ms', () => {
