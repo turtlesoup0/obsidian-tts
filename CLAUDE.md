@@ -1,64 +1,4 @@
-# Quick Reference
-
-1. "Before writing any code, describe your approach and wait for approval. Always ask clarifying questions before writing any code if requirements are ambiguous."
-2. "If a task requires changes to more than 3 files, stop and break it into smaller tasks first."
-3. "After writing code, list what could break and suggest tests to cover it."
-4. "When there's a bug, start by writing a test that reproduces it, then fix it until the test passes."
-5. "Every time I correct you, add a new rule to the CLAUDE.md file so it never happens again."
-
----
-
-# Golden Rules
-
-These rules take the HIGHEST priority and MUST be followed before any other directive.
-
-## Rule 1: Approach First, Code Second
-
-- [HARD] Before writing ANY code, describe your planned approach in detail and wait for explicit user approval
-- [HARD] If requirements are ambiguous or underspecified, ask clarifying questions BEFORE writing a single line of code
-- Never assume intent — validate understanding first, implement second
-- Present your approach as a numbered plan showing: what files will be changed, what the changes will do, and why this approach was chosen
-- Only proceed to implementation after receiving clear confirmation (e.g. "yes", "go ahead", "approved")
-
-## Rule 2: Scope Control — 3-File Limit
-
-- [HARD] If a task requires changes to more than 3 files, STOP immediately and break it into smaller, independently deliverable sub-tasks
-- Present each sub-task with its scope (which files, what changes) and ask the user to confirm the order of execution
-- Each sub-task should be completable and verifiable on its own
-- This prevents large, hard-to-review changesets and reduces the risk of cascading errors
-
-## Rule 3: Impact Analysis After Every Change
-
-- [HARD] After writing or modifying code, provide an explicit impact analysis listing:
-  1. What existing functionality could break as a result of the change
-  2. Edge cases and boundary conditions that may be affected
-  3. Suggested tests (unit, integration, or E2E) to cover the changed behavior
-- Never consider a code change "done" until this analysis has been presented to the user
-
-## Rule 4: Bug Fix Protocol — Test First
-
-- [HARD] When fixing a bug, ALWAYS start by writing a failing test that reproduces the bug
-- Only after the test reliably fails, implement the fix
-- The fix is considered complete ONLY when the reproduction test passes along with all existing tests
-- This ensures the bug is truly fixed and prevents regressions in the future
-
-## Rule 5: Adaptive Learning — Self-Correcting Rules
-
-- [HARD] Every time the user corrects a mistake or provides feedback on incorrect behavior, add a new rule to this CLAUDE.md file documenting the lesson learned
-- The new rule must be specific, actionable, and prevent the exact same mistake from recurring
-- Place new rules in a dedicated "Learned Rules" section at the bottom of this file
-- Each learned rule should reference the date and context of the correction
-
----
-
-# Learned Rules
-
-## LR-001: 커밋은 반드시 사용자가 명시적으로 요청할 때만 (2026-02-06)
-
-- [HARD] git commit은 사용자가 "커밋해", "commit 해줘" 등 명시적으로 요청할 때만 실행
-- 코드 변경 후 자동으로 커밋하지 않음
-- "Obsidian 파일 리버트 방지"와 같은 기술적 이유로도 사용자 동의 없이 커밋 금지
-- 커밋이 필요하다고 판단되면 사용자에게 먼저 물어볼 것
+# obsidian-tts 작업 규칙
 
 ## LR-002: 아키텍처 방향 인식 필수 — 로컬 우선, Azure 레거시 (2026-04-13)
 
@@ -100,6 +40,22 @@ These rules take the HIGHEST priority and MUST be followed before any other dire
   2. `AudioRecoveryStrategy.performRecovery` last resort 분기: `if (window.ttsPlayer.speakNote && document.visibilityState !== 'hidden') { ... }`
   3. `AudioPlaybackWatchdog.checkStateConsistency` 첫 줄: `if (document.visibilityState === 'hidden') return;`
 - 이 3개 가드의 역할: 백그라운드에서 iOS 가 발화하는 정상 pause / transient mismatch 를 abnormal 로 오분류해 recovery 사이클을 발동시키는 것 방지. recovery 가 `audioElement.src` 를 재할당하면 iOS 오디오 세션이 즉시 종료됨.
-- 백그라운드 복구는 100% `tts-engine/view.js` 의 `visibilitychange` 핸들러 (현재 line 329-413) 책임. state-machine 은 hidden 동안 손대지 않는다.
+- 백그라운드 복구는 100% `tts-engine/view.js` 의 `visibilitychange` 핸들러 책임. state-machine 은 hidden 동안 손대지 않는다.
 - 리팩토링 / 코드 정리 시 "안 쓰이는 가드처럼 보임" 으로 제거 금지. 5838bea + 092900e (2026-04-15) 에서 회귀 대응으로 추가됐다가 d4c6b69 (2026-04-25) 의 정리 리팩토링에서 셋 다 한꺼번에 사라져 통합노트 새 탭 열기 → TTS 재생 중단 회귀 발생.
 - 근거: 2026-04-28 사용자 보고 — iPhone 15 Pro Max, TTS 재생 중 통합노트 새 탭 열기 → 재생 중단. 추적 결과 d4c6b69 가 가드 3개를 인지 없이 동시 제거한 것이 원인.
+
+## LR-006: obsidian-tts 형상관리 — Projects 가 SoT, vault 는 sync 대상 (2026-04-25)
+
+- [HARD] **obsidian-tts 코드 수정은 `~/Projects/obsidian-tts/` 에서만** 한다 (git Source of Truth, public repo)
+- [HARD] **`~/obsidian/turtlesoup0/3_Resource/obsidian/views/` 직접 편집 금지** — 다음 sync 시 덮어써짐
+- [HARD] vault 디렉터리(`~/obsidian/turtlesoup0/`) 안에 `.git` 디렉터리를 두지 않는다 — 다른 ADK/agent 가 실수로 만들면 즉시 제거
+- 표준 워크플로:
+  1. `~/Projects/obsidian-tts/` 에서 `views/...` 수정
+  2. `./scripts/sync-to-vault.sh` 실행 (단방향 rsync, `--dry-run` 으로 미리보기). 볼트에만 있는 수정이 있으면 멈추므로 `--force` 로 덮기 전에 내용을 확인한다
+  3. Obsidian 리로드 (Cmd+R 또는 앱 재기동) → 동작 검증
+  4. OK 이고 사용자가 커밋을 요청하면 Projects 에서 `git commit + git push origin <branch>`
+- sync 스크립트가 제외하는 파일:
+  - `.DS_Store`, `*.bak*`, `*.broken-*`, `obsidian-tts-config.md`, `TTS 발음 사전.md`, `CODE-ANALYSIS-*.md` (vault 에서 직접 관리하는 파일 보존)
+- 새 기능 작업은 `feat/<name>` 브랜치에서 진행, main 직접 푸시 지양
+- 커밋 메시지에 변경 항목을 bullet 로 명시
+- 근거: 2026-04-25 vault 와 Projects 의 tts-engine/view.js 가 768줄 vs 1588줄 로 디버전스 → Task 2(shuffle+domain) 를 main 에 cherry-pick 불가 사태 → feat/phase1-background-tts 14 커밋으로 정리 + sync 스크립트 도입으로 SoT 단일화. 이전엔 일관된 룰이 없어 Task 1 양쪽 동기 편집, Task 2 vault only 등 매번 다른 판단으로 정합성 무너졌음.
