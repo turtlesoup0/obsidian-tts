@@ -21,6 +21,13 @@ final class PlayerController: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var isLoading = false
     @Published private(set) var lastError: String?
+    @Published private(set) var mode: PlaybackMode = .sequential
+    @Published private(set) var filter = PlaylistFilter()
+    /// 재생 속도 배율. AVPlayer.defaultRate 로 지정해 play() 와 다음 노트에도 그대로 적용된다.
+    @Published private(set) var rate: Float = 1
+    /// 필터에 맞는 재생목록 인덱스 (재생목록 순서). 다음/이전/랜덤은 이 안에서만 움직인다.
+    @Published private(set) var active: [Int] = []
+    private var activePos: [Int: Int] = [:]
 
     private let client = ServerClient.shared
     private let player = AVQueuePlayer()
@@ -32,6 +39,9 @@ final class PlayerController: ObservableObject {
     private var generation = 0
     private var prefetchTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
+    /// 랜덤 모드의 재생 순서 (재생목록 인덱스의 순열). 한 바퀴 끝나면 다시 섞는다.
+    private var shuffleOrder: [Int] = []
+    private var shuffleSig = -1
 
     private init() {
         if let cached = client.loadCachedPlaylist() {
@@ -39,9 +49,21 @@ final class PlayerController: ObservableObject {
             etag = cached.etag
         }
         index = UserDefaults.standard.integer(forKey: "lastIndex")
+        mode = PlaybackMode(rawValue: UserDefaults.standard.string(forKey: "playbackMode") ?? "") ?? .sequential
+        shuffleOrder = UserDefaults.standard.array(forKey: "shuffleOrder") as? [Int] ?? []
+        if let data = UserDefaults.standard.data(forKey: "playlistFilter"),
+           let saved = try? JSONDecoder().decode(PlaylistFilter.self, from: data) {
+            filter = saved
+        }
+        let savedRate = UserDefaults.standard.float(forKey: "playbackRate")
+        if PlaybackRate.all.contains(savedRate) { rate = savedRate }
+        player.defaultRate = rate
+        recomputeActive()
         player.actionAtItemEnd = .advance
 
+        #if os(iOS)   // macOS 에는 AVAudioSession 이 없다
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+        #endif
         configureRemoteCommands()
         observeNotifications()
         publishSnapshot()
@@ -73,7 +95,91 @@ final class PlayerController: ObservableObject {
     }
 
     func next() async {
-        await start(at: index + 1)
+        await start(at: nextIndex(after: index))
+    }
+
+    func toggleMode() {
+        setMode(mode == .shuffle ? .sequential : .shuffle)
+    }
+
+    func setMode(_ newMode: PlaybackMode) {
+        guard newMode != mode else { return }
+        mode = newMode
+        UserDefaults.standard.set(newMode.rawValue, forKey: "playbackMode")
+        if newMode == .shuffle { rebuildShuffle(startingAt: index) }
+        requeueNext()
+        updateNowPlaying()
+        publishSnapshot()
+    }
+
+    func setRate(_ newRate: Float) {
+        guard newRate != rate, PlaybackRate.all.contains(newRate) else { return }
+        rate = newRate
+        UserDefaults.standard.set(newRate, forKey: "playbackRate")
+        player.defaultRate = newRate
+        if isPlaying { player.rate = newRate }   // 멈춘 상태에서 rate 를 바꾸면 재생이 시작된다
+        updateNowPlaying()
+        publishSnapshot()
+    }
+
+    func cycleRate() {
+        setRate(PlaybackRate.next(after: rate))
+    }
+
+    func setFilter(_ newFilter: PlaylistFilter) {
+        guard newFilter != filter else { return }
+        filter = newFilter
+        if let data = try? JSONEncoder().encode(newFilter) {
+            UserDefaults.standard.set(data, forKey: "playlistFilter")
+        }
+        recomputeActive()
+        if mode == .shuffle { rebuildShuffle(startingAt: index) }
+        requeueNext()
+        updateNowPlaying()
+        publishSnapshot()
+    }
+
+    /// 미리보기용: 이 필터에 맞는 노트 수
+    func count(matching f: PlaylistFilter) -> Int {
+        playlist.reduce(0) { $0 + (f.matches($1) ? 1 : 0) }
+    }
+
+    /// 재생목록에 있는 도메인(폴더) 목록
+    var availableDomains: [String] {
+        Array(Set(playlist.compactMap { PlaylistFilter.domain(of: $0) })).sorted()
+    }
+
+    /// 재생목록에 있는 #YYYY모의 연도 목록
+    var availableMockYears: [Int] {
+        var years = Set<Int>()
+        for item in playlist {
+            for tag in item.tags ?? [] where tag.hasSuffix("모의") && tag.count == 7 {
+                if let y = Int(tag.dropFirst().prefix(4)) { years.insert(y) }
+            }
+        }
+        return years.sorted()
+    }
+
+    /// 필터 목록 안에서의 위치 (현재 노트가 필터 밖이면 nil)
+    var activePosition: Int? { activePos[index] }
+
+    private func recomputeActive() {
+        active = playlist.indices.filter { filter.matches(playlist[$0]) }
+        var pos: [Int: Int] = [:]
+        pos.reserveCapacity(active.count)
+        for (p, i) in active.enumerated() { pos[i] = p }
+        activePos = pos
+    }
+
+    /// 이미 큐에 받아 둔 '다음 노트' 를 버리고 현재 방식·필터 기준으로 다시 받는다
+    private func requeueNext() {
+        for extra in player.items().dropFirst() {
+            itemPaths.removeValue(forKey: extra)
+            player.remove(extra)
+        }
+        if player.currentItem != nil, playlist.indices.contains(index) {
+            prefetchNext(after: index)
+        }
     }
 
     func previous() async {
@@ -83,7 +189,7 @@ final class PlayerController: ObservableObject {
             updateNowPlaying()
             return
         }
-        await start(at: max(index - 1, 0))
+        await start(at: previousIndex(before: index))
     }
 
     func play(at i: Int) async {
@@ -99,11 +205,13 @@ final class PlayerController: ObservableObject {
             let currentPath = playlist.indices.contains(index) ? playlist[index].notePath : nil
             playlist = fresh.items
             etag = fresh.etag
+            recomputeActive()
             if let path = currentPath, let i = playlist.firstIndex(where: { $0.notePath == path }) {
                 index = i
             } else if index >= playlist.count {
                 index = 0
             }
+            if mode == .shuffle { rebuildShuffle(startingAt: index) }
             lastError = nil
             publishSnapshot()
         } catch {
@@ -134,13 +242,19 @@ final class PlayerController: ObservableObject {
             return
         }
 
+        guard let firstActive = active.first else {
+            lastError = "필터(\(filter.summary))에 맞는 노트가 없어요."
+            return
+        }
         var target: Int
         if let requested {
             target = requested
         } else {
-            target = await resumeIndex()
+            // 이어 듣기 위치가 필터 밖이면 그 뒤의 첫 필터 노트부터
+            let resume = await resumeIndex()
+            target = activePos[resume] != nil ? resume : (active.first(where: { $0 > resume }) ?? firstActive)
         }
-        if target >= playlist.count || target < 0 { target = 0 }   // 끝까지 들으면 처음부터
+        if !playlist.indices.contains(target) { target = firstActive }
         let item = playlist[target]
 
         do {
@@ -150,6 +264,7 @@ final class PlayerController: ObservableObject {
             player.removeAllItems()
             itemPaths.removeAll()
             let avItem = AVPlayerItem(url: url)
+            avItem.audioTimePitchAlgorithm = .timeDomain   // 음성용: 속도를 바꿔도 음높이 유지
             itemPaths[avItem] = item.notePath
             player.insert(avItem, after: nil)
             activateSession()
@@ -170,14 +285,15 @@ final class PlayerController: ObservableObject {
     /// 서버 위치 → (경로 일치 확인) → 로컬 마지막 인덱스 순으로 이어 듣기 위치 결정
     private func resumeIndex() async -> Int {
         if let pos = try? await client.fetchPosition(), pos.lastPlayedIndex >= 0 {
-            if let path = pos.notePath, !path.isEmpty {
-                if playlist.indices.contains(pos.lastPlayedIndex),
-                   playlist[pos.lastPlayedIndex].notePath == path {
-                    return pos.lastPlayedIndex
-                }
-                if let i = playlist.firstIndex(where: { $0.notePath == path }) { return i }
+            // 서버 위치의 번호는 옵시디언 목록 기준 → 경로 → obsIndex 순으로 찾는다
+            if let path = pos.notePath, !path.isEmpty,
+               let i = playlist.firstIndex(where: { $0.notePath == path }) {
+                return i
             }
-            if playlist.indices.contains(pos.lastPlayedIndex) { return pos.lastPlayedIndex }
+            if let i = playlist.firstIndex(where: { $0.obsIndex == pos.lastPlayedIndex }) { return i }
+            if playlist.allSatisfy({ $0.obsIndex == nil }), playlist.indices.contains(pos.lastPlayedIndex) {
+                return pos.lastPlayedIndex       // 구 목록(obsIndex 없음)은 번호가 그대로 일치
+            }
         }
         return playlist.indices.contains(index) ? index : 0
     }
@@ -185,7 +301,12 @@ final class PlayerController: ObservableObject {
     private func didStartItem(at i: Int) {
         UserDefaults.standard.set(i, forKey: "lastIndex")
         let item = playlist[i]
-        Task { await client.savePosition(index: i, item: item) }
+        // 옵시디언은 서버 위치를 '자기 목록 번호' 로 읽으므로 obsIndex 로 저장.
+        // 옵시디언 목록에 없는 노트(-1)는 저장하지 않는다. 구 목록(obsIndex 없음)은 번호 그대로.
+        let obsIndex = item.obsIndex ?? i
+        if obsIndex >= 0 {
+            Task { await client.savePosition(index: obsIndex, item: item) }
+        }
         updateNowPlaying()
         publishSnapshot()
         prefetchNext(after: i)
@@ -196,12 +317,63 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    // MARK: - 재생 순서
+
+    private func nextIndex(after i: Int) -> Int {
+        guard let firstActive = active.first else { return i }
+        switch mode {
+        case .sequential:
+            if let p = activePos[i] { return active[(p + 1) % active.count] }
+            return active.first(where: { $0 > i }) ?? firstActive
+        case .shuffle:
+            ensureShuffle(current: i)
+            if let p = shuffleOrder.firstIndex(of: i) {
+                if p + 1 < shuffleOrder.count { return shuffleOrder[p + 1] }
+                // 한 바퀴를 다 돌았으면 지금 노트를 맨 앞에 두고 다시 섞는다
+                rebuildShuffle(startingAt: i)
+                return shuffleOrder.count > 1 ? shuffleOrder[1] : i
+            }
+            return shuffleOrder.first ?? firstActive
+        }
+    }
+
+    private func previousIndex(before i: Int) -> Int {
+        guard let firstActive = active.first else { return i }
+        switch mode {
+        case .sequential:
+            if let p = activePos[i] { return p > 0 ? active[p - 1] : i }
+            return active.last(where: { $0 < i }) ?? firstActive
+        case .shuffle:
+            ensureShuffle(current: i)
+            if let p = shuffleOrder.firstIndex(of: i), p > 0 { return shuffleOrder[p - 1] }
+            return i
+        }
+    }
+
+    private var activeSignature: Int {
+        active.count &* 1_000_003 &+ active.reduce(0, &+)
+    }
+
+    /// 필터 목록이 바뀌었으면 다시 섞는다
+    private func ensureShuffle(current: Int) {
+        if shuffleSig != activeSignature || shuffleOrder.count != active.count {
+            rebuildShuffle(startingAt: current)
+        }
+    }
+
+    private func rebuildShuffle(startingAt current: Int) {
+        var rest = active.filter { $0 != current }
+        rest.shuffle()
+        shuffleOrder = activePos[current] != nil ? [current] + rest : rest
+        shuffleSig = activeSignature
+        UserDefaults.standard.set(shuffleOrder, forKey: "shuffleOrder")
+    }
+
     /// 다음 노트를 받아 큐 뒤에 붙인다 (이미 붙어 있으면 생략)
     private func prefetchNext(after i: Int) {
         prefetchTask?.cancel()
         guard !playlist.isEmpty else { return }
-        let nextIndex = (i + 1) % playlist.count
-        let nextItem = playlist[nextIndex]
+        let nextItem = playlist[nextIndex(after: i)]
         let gen = generation
         prefetchTask = Task { [weak self] in
             guard let self else { return }
@@ -209,6 +381,7 @@ final class PlayerController: ObservableObject {
             guard !Task.isCancelled, gen == self.generation else { return }
             guard self.player.items().count <= 1, let last = self.player.items().last else { return }
             let avItem = AVPlayerItem(url: url)
+            avItem.audioTimePitchAlgorithm = .timeDomain   // 음성용: 속도를 바꿔도 음높이 유지
             self.itemPaths[avItem] = nextItem.notePath
             self.player.insert(avItem, after: last)
         }
@@ -227,13 +400,16 @@ final class PlayerController: ObservableObject {
         }
         // 미리 받기가 아직 안 끝났으면 직접 이어서 재생
         let finishedIndex = playlist.firstIndex(where: { $0.notePath == finishedPath }) ?? index
-        Task { await self.start(at: finishedIndex + 1) }
+        let following = nextIndex(after: finishedIndex)
+        Task { await self.start(at: following) }
     }
 
     // MARK: - 오디오 세션 / 알림
 
     private func activateSession() {
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
     }
 
     private func observeNotifications() {
@@ -245,6 +421,7 @@ final class PlayerController: ObservableObject {
             MainActor.assumeIsolated { self?.itemDidFinish(item) }
         })
 
+        #if os(iOS)
         observers.append(center.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
@@ -271,6 +448,7 @@ final class PlayerController: ObservableObject {
                 self.publishSnapshot()
             }
         })
+        #endif
     }
 
     private func configureRemoteCommands() {
@@ -295,6 +473,13 @@ final class PlayerController: ObservableObject {
             Task { @MainActor in await self?.previous() }
             return .success
         }
+        center.changePlaybackRateCommand.supportedPlaybackRates = PlaybackRate.all.map { NSNumber(value: $0) }
+        center.changePlaybackRateCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackRateCommandEvent else { return .commandFailed }
+            let newRate = event.playbackRate
+            Task { @MainActor in self?.setRate(newRate) }
+            return .success
+        }
     }
 
     // MARK: - 표시 상태
@@ -306,8 +491,9 @@ final class PlayerController: ObservableObject {
         }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: playlist[index].title,
-            MPMediaItemPropertyArtist: "기술사 출제예상 \(index + 1)/\(playlist.count)",
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+            MPMediaItemPropertyArtist: "기술사 출제예상 \(displayPosition)" + (mode == .shuffle ? " · 랜덤" : ""),
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(rate)
         ]
         let elapsed = player.currentTime().seconds
         if elapsed.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed }
@@ -315,6 +501,16 @@ final class PlayerController: ObservableObject {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        #if os(macOS)   // macOS 는 재생 상태를 직접 알려야 제어 센터·미디어 키가 동작한다
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+        #endif
+    }
+
+    /// "n/M" (필터 목록 기준). 현재 노트가 필터 밖이면 "–/M"
+    var displayPosition: String {
+        let total = active.count
+        if let p = activePos[index] { return "\(p + 1)/\(total)" }
+        return "–/\(total)"
     }
 
     private func publishSnapshot() {
@@ -324,8 +520,11 @@ final class PlayerController: ObservableObject {
         } else {
             let i = playlist.indices.contains(index) ? index : 0
             snap = NowPlayingSnapshot(
-                title: playlist[i].title, index: i, count: playlist.count,
-                isPlaying: isPlaying, isLoading: isLoading, updatedAt: Date()
+                title: playlist[i].title,
+                index: activePos[i] ?? -1,
+                count: active.count,
+                isPlaying: isPlaying, isLoading: isLoading, updatedAt: Date(),
+                isShuffle: mode == .shuffle, rate: rate
             )
         }
         snap.save()

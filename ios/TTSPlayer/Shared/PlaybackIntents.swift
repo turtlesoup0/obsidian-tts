@@ -45,3 +45,29 @@ struct PreviousTrackIntent: AudioPlaybackIntent {
         return .result()
     }
 }
+
+struct CycleRateIntent: AudioPlaybackIntent {
+    static let title: LocalizedStringResource = "재생 속도 바꾸기"
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        #if !WIDGET_EXTENSION
+        await PlayerController.shared.cycleRate()
+        #endif
+        return .result()
+    }
+}
+
+struct ToggleShuffleIntent: AudioPlaybackIntent {
+    static let title: LocalizedStringResource = "랜덤 재생 전환"
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        #if !WIDGET_EXTENSION
+        await PlayerController.shared.toggleMode()
+        #endif
+        return .result()
+    }
+}

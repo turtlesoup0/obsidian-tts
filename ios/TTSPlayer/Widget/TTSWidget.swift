@@ -34,44 +34,81 @@ struct NowPlayingWidgetView: View {
     let entry: NowPlayingEntry
 
     var body: some View {
-        let s = entry.snapshot
+        NowPlayingContent(s: entry.snapshot, compact: family == .systemSmall)
+            .containerBackground(.fill.tertiary, for: .widget)
+    }
+}
+
+/// 위젯 내용. compact = 가장 작은 크기 (버튼 구성은 같고 글자와 간격만 줄인다)
+struct NowPlayingContent: View {
+    let s: NowPlayingSnapshot
+    let compact: Bool
+
+    private var position: String {
+        guard s.count > 0 else { return compact ? "TTS" : "출제예상 TTS" }
+        return "\(s.index >= 0 ? String(s.index + 1) : "–")/\(s.count)"
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Image(systemName: s.isLoading ? "hourglass" : "waveform")
-                Text(s.count > 0 ? "\(s.index + 1) / \(s.count)" : "출제예상 TTS")
+            HStack(spacing: compact ? 6 : 8) {
+                if s.isLoading || !compact {
+                    Image(systemName: s.isLoading ? "hourglass" : "waveform")
+                }
+                Text(position)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
+                Button(intent: CycleRateIntent()) {
+                    Text(PlaybackRate.label(s.rate ?? 1))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle((s.rate ?? 1) == 1 ? Color.secondary : Color.accentColor)
+                        .fixedSize()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.quaternary, in: Capsule())
+                }
+                .accessibilityLabel("재생 속도 \(PlaybackRate.label(s.rate ?? 1))")
+                Button(intent: ToggleShuffleIntent()) {
+                    Image(systemName: "shuffle")
+                        .font(.caption.weight(s.isShuffle ? .bold : .regular))
+                        .foregroundStyle(s.isShuffle ? Color.accentColor : Color.secondary)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                }
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
 
             Text(s.title)
-                .font(family == .systemSmall ? .subheadline.weight(.semibold) : .headline)
-                .lineLimit(family == .systemSmall ? 3 : 2)
+                .font(compact ? .subheadline.weight(.semibold) : .headline)
+                .lineLimit(compact ? 3 : 2)
                 .minimumScaleFactor(0.8)
 
             Spacer(minLength: 0)
 
-            HStack {
-                if family != .systemSmall {
-                    Button(intent: PreviousTrackIntent()) {
-                        Image(systemName: "backward.fill")
-                    }
-                    Spacer()
+            HStack(spacing: 0) {
+                Button(intent: PreviousTrackIntent()) {
+                    Image(systemName: "backward.fill")
+                        .frame(width: 40, height: 36, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
+                Spacer(minLength: 0)
                 Button(intent: TogglePlaybackIntent()) {
                     Image(systemName: s.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 34))
+                        .font(.system(size: 36))
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 Button(intent: NextTrackIntent()) {
                     Image(systemName: "forward.fill")
+                        .frame(width: 40, height: 36, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
             }
             .font(.title3)
-            .buttonStyle(.plain)
         }
-        .containerBackground(.fill.tertiary, for: .widget)
+        .buttonStyle(.plain)
     }
 }
 
@@ -80,9 +117,12 @@ struct TTSPlayerWidget: Widget {
         StaticConfiguration(kind: AppConfig.widgetKind, provider: NowPlayingProvider()) { entry in
             NowPlayingWidgetView(entry: entry)
         }
-        .configurationDisplayName("출제예상 TTS")
+        .configurationDisplayName(AppConfig.widgetName)
         .description("기술사 출제예상 노트를 위젯에서 바로 재생해요.")
         .supportedFamilies([.systemSmall, .systemMedium])
+        #if os(iOS)   // Mac 에는 전용 위젯이 있으므로 아이폰 위젯이 앞에 나오지 않게 한다
+        .disfavoredLocations([.iPhoneWidgetsOnMac], for: [.systemSmall, .systemMedium])
+        #endif
     }
 }
 

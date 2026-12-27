@@ -44,7 +44,12 @@ final class ServerClient {
         if let saved = defaults.string(forKey: "deviceId") {
             deviceId = saved
         } else {
-            let id = "iOSWidget-" + UUID().uuidString.prefix(8).lowercased()
+            #if os(macOS)
+            let prefix = "macOSWidget-"
+            #else
+            let prefix = "iOSWidget-"
+            #endif
+            let id = prefix + UUID().uuidString.prefix(8).lowercased()
             defaults.set(id, forKey: "deviceId")
             deviceId = id
         }

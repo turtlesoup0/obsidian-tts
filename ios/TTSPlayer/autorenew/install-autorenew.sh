@@ -1,5 +1,7 @@
 #!/bin/bash
-# 매일 04:17 에 renew.sh 실행하는 LaunchAgent 등록 (해제: bash install-autorenew.sh --uninstall)
+# renew.sh 를 매일 21:17 + 로그인/깨어날 때 실행하는 LaunchAgent 등록
+# (맥북은 잠자기가 잦아 새벽 실행 대신 저녁 + 로그인 시점으로 잡음)
+# 해제: bash install-autorenew.sh --uninstall
 set -euo pipefail
 LABEL="com.turtlesoup0.ttsplayer.renew"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -15,10 +17,10 @@ cat > "$PLIST" <<PL
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key><array><string>/bin/bash</string><string>$SCRIPT</string></array>
-  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>17</integer></dict>
-  <key>RunAtLoad</key><false/>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>21</integer><key>Minute</key><integer>17</integer></dict>
+  <key>RunAtLoad</key><true/>
 </dict></plist>
 PL
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "등록 완료: 매일 04:17 확인, 마지막 설치 5일 경과 시 재설치 (로그: $(dirname "$SCRIPT")/renew.log)"
+echo "등록 완료: 로그인 시 + 매일 21:17 확인, 만료 7일 전부터 재설치 (로그: $(dirname "$SCRIPT")/renew.log)"

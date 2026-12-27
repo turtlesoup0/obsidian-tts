@@ -6,5 +6,6 @@ Widget/*.entitlements
 build/
 DerivedData/
 autorenew/last-install
+autorenew/expires/
 autorenew/renew.log
 .team-id
